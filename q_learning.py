@@ -10,7 +10,7 @@ import json
 import random
 from collections import deque
 from pathlib import Path
-from typing import Deque, Dict, List, Mapping, Optional, Sequence, Tuple
+from typing import Deque, Dict, List, Mapping, Optional, Sequence, Tuple, Union
 
 
 ReplayTransition = Tuple[str, int, float, str, Tuple[int, ...], bool, int]
@@ -223,8 +223,9 @@ class QLearningAgent:
         """Giảm xác suất khám phá sau mỗi episode, giữ epsilon không dưới giới hạn."""
         self.epsilon = max(self.epsilon_min, self.epsilon * self.epsilon_decay)
 
-    def save(self, path: Path) -> None:
+    def save(self, path: Union[Path, str]) -> None:
         """Lưu Q-table thành JSON để có thể tiếp tục dùng hoặc kiểm tra."""
+        path = Path(path)
         path.parent.mkdir(parents=True, exist_ok=True)
         rows = [
             {"state": state, "action_id": action, "q_value": value}
@@ -232,8 +233,23 @@ class QLearningAgent:
         ]
         path.write_text(json.dumps(rows, ensure_ascii=False), encoding="utf-8")
 
-    def load(self, path: Path) -> None:
+    @classmethod
+    def from_checkpoint(cls, path: Union[Path, str], **kwargs) -> "QLearningAgent":
+        """Khởi tạo agent và nạp Q-table từ đường dẫn đã cho."""
+        agent = cls(**kwargs)
+        agent.load(path)
+        return agent
+
+    @classmethod
+    def load_from_file(cls, path: Union[Path, str], **kwargs) -> "QLearningAgent":
+        """Nạp Q-table từ file JSON và trả về một instance QLearningAgent mới."""
+        agent = cls(**kwargs)
+        agent.load(path)
+        return agent
+
+    def load(self, path: Union[Path, str]) -> None:
         """Đọc Q-table JSON và báo lỗi rõ nếu cấu trúc dữ liệu không đúng."""
+        path = Path(path)
         rows = json.loads(path.read_text(encoding="utf-8"))
         if not isinstance(rows, list):
             raise ValueError("Q-table phải là danh sách các dòng JSON.")

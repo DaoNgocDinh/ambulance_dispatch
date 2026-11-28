@@ -11,11 +11,14 @@ const state = {
   playTimer: null,
   speedDelay: 400, // ms per step
   autoDispatch: true,
+  activePolicy: 'heuristic',
   selectedAmbulanceId: null,
   hoveredEntity: null,
   clickedEntity: null,
   soundEnabled: true,
   logFilter: 'all',
+  mapCanvasTheme: localStorage.getItem('ambulance_map_canvas_theme') || 'sky-blue',
+  sidebarCollapsed: localStorage.getItem('ambulance_sidebar_collapsed') === 'true',
 
   // Viewport / Camera Transform
   view: {
@@ -102,21 +105,41 @@ const dom = {
   btnReset: document.getElementById('btn-reset'),
   speedSlider: document.getElementById('speed-slider'),
   speedValText: document.getElementById('speed-val-text'),
+  btnThemeToggle: document.getElementById('btn-theme-toggle'),
+  themeIcon: document.getElementById('theme-icon'),
+  themeLabel: document.getElementById('theme-label'),
   btnSound: document.getElementById('btn-sound'),
   soundIcon: document.getElementById('sound-icon'),
   btnExportLog: document.getElementById('btn-export-log'),
   btnConfig: document.getElementById('btn-config'),
 
-  // Map tools
+  // Map tools & Legend
+  btnToggleLegend: document.getElementById('btn-toggle-legend'),
+  mapLegend: document.getElementById('map-legend'),
+  legendCloseBtn: document.getElementById('legend-close-btn'),
   btnZoomIn: document.getElementById('btn-zoom-in'),
   btnZoomOut: document.getElementById('btn-zoom-out'),
   btnZoomFit: document.getElementById('btn-zoom-fit'),
+  btnFullscreen: document.getElementById('btn-fullscreen'),
+  btnFullscreenHeader: document.getElementById('btn-fullscreen-header'),
+  btnToggleSidebar: document.getElementById('btn-toggle-sidebar'),
+  btnSidebarCollapse: document.getElementById('btn-sidebar-collapse'),
+  mapCanvasTheme: document.getElementById('map-canvas-theme'),
+  sidebarSection: document.querySelector('.sidebar-section'),
 
-  // Mode
+  // Mode & Policy
+  algoSelect: document.getElementById('algo-select'),
+  btnBenchmark: document.getElementById('btn-benchmark'),
   modeAuto: document.getElementById('mode-auto'),
   modeManual: document.getElementById('mode-manual'),
   manualBanner: document.getElementById('manual-banner'),
   btnCancelManual: document.getElementById('btn-cancel-manual'),
+
+  // Active Policy & Details
+  algoActiveBadge: document.getElementById('algo-active-badge'),
+  algoAuthorText: document.getElementById('algo-author-text'),
+  algoTypeText: document.getElementById('algo-type-text'),
+  algoDecisionText: document.getElementById('algo-decision-text'),
 
   // Header Displays
   clockMinute: document.getElementById('clock-minute'),
@@ -173,6 +196,16 @@ const dom = {
   cfgMaxTime: document.getElementById('cfg-max-time'),
   cfgOvertime: document.getElementById('cfg-overtime'),
   cfgSeed: document.getElementById('cfg-seed'),
+
+  // Benchmark Modal
+  benchmarkModal: document.getElementById('benchmark-modal'),
+  benchModalCloseBtn: document.getElementById('bench-modal-close-btn'),
+  btnBenchClose: document.getElementById('btn-bench-close'),
+  btnRunBenchmark: document.getElementById('btn-run-benchmark'),
+  benchEpisodes: document.getElementById('bench-episodes'),
+  benchLoading: document.getElementById('bench-loading'),
+  benchResultsContainer: document.getElementById('bench-results-container'),
+  benchCards: document.getElementById('bench-cards'),
 };
 
 const ctx = dom.canvas.getContext('2d');
@@ -304,10 +337,21 @@ function drawScene() {
   drawAmbulances();
 }
 
+function getMapThemeMode() {
+  return state.mapCanvasTheme || 'sky-blue';
+}
+
+function isMapBright() {
+  const t = getMapThemeMode();
+  return t !== 'dark' || document.body.classList.contains('light-theme');
+}
+
 function drawRoadNetwork() {
   const edges = state.mapData.edges;
   const congestionMap = state.simState.edge_congestion || {};
   const isHoveredEdge = state.hoveredEntity && state.hoveredEntity.type === 'edge';
+  const isBright = isMapBright();
+  const mapTheme = getMapThemeMode();
 
   edges.forEach((edge) => {
     const uPos = worldToScreen(edge.x1, edge.y1);
@@ -329,11 +373,28 @@ function drawRoadNetwork() {
     const endX = vPos.x + nx * laneOffset;
     const endY = vPos.y + ny * laneOffset;
 
-    // Congestion color
+    // Congestion color based on map theme
     const cong = congestionMap[edge.edge_id] || edge.congestion;
-    let color = '#10b981'; // Green
-    if (cong === 2) color = '#f59e0b'; // Amber
-    if (cong === 3) color = '#ef4444'; // Red
+    let color = '#10b981'; // Green default
+
+    if (isBright) {
+      if (mapTheme === 'mint-green') {
+        color = '#047857'; // Deep emerald
+        if (cong === 2) color = '#d97706'; // Amber
+        if (cong === 3) color = '#dc2626'; // Red
+      } else if (mapTheme === 'sky-blue') {
+        color = '#0284c7'; // Rich sky cyan / ocean
+        if (cong === 2) color = '#d97706'; // Amber
+        if (cong === 3) color = '#dc2626'; // Red
+      } else {
+        color = '#059669'; // Slate light
+        if (cong === 2) color = '#d97706';
+        if (cong === 3) color = '#dc2626';
+      }
+    } else {
+      if (cong === 2) color = '#f59e0b';
+      if (cong === 3) color = '#ef4444';
+    }
 
     const isHovered = isHoveredEdge && state.hoveredEntity.data.edge_id === edge.edge_id;
 
@@ -341,11 +402,13 @@ function drawRoadNetwork() {
     ctx.beginPath();
     ctx.moveTo(startX, startY);
     ctx.lineTo(endX, endY);
-    ctx.strokeStyle = isHovered ? '#60a5fa' : color;
-    ctx.lineWidth = isHovered ? 4.5 : 2.5;
+    ctx.strokeStyle = isHovered ? (isBright ? '#1d4ed8' : '#60a5fa') : color;
+    ctx.lineWidth = isHovered ? 4.5 : (isBright ? 2.8 : 2.5);
     ctx.lineCap = 'round';
-    ctx.shadowColor = isHovered ? '#3b82f6' : (cong === 3 ? 'rgba(239, 68, 68, 0.4)' : 'transparent');
-    ctx.shadowBlur = isHovered ? 10 : (cong === 3 ? 6 : 0);
+    ctx.shadowColor = isHovered
+      ? (isBright ? 'rgba(37,99,235,0.35)' : '#3b82f6')
+      : (cong === 3 ? (isBright ? 'rgba(220,38,38,0.25)' : 'rgba(239, 68, 68, 0.4)') : 'transparent');
+    ctx.shadowBlur = isHovered ? (isBright ? 8 : 10) : (cong === 3 ? (isBright ? 4 : 6) : 0);
     ctx.stroke();
 
     // Directional Arrow along the lane
@@ -367,7 +430,7 @@ function drawRoadNetwork() {
         ay - arrowSize * Math.sin(angle + Math.PI / 6)
       );
       ctx.closePath();
-      ctx.fillStyle = isHovered ? '#93c5fd' : color;
+      ctx.fillStyle = isHovered ? (isBright ? '#1d4ed8' : '#93c5fd') : color;
       ctx.fill();
     }
     ctx.restore();
@@ -377,6 +440,8 @@ function drawRoadNetwork() {
 function drawNodes() {
   const nodes = state.mapData.nodes;
   const isHoveredNode = state.hoveredEntity && state.hoveredEntity.type === 'node';
+  const isBright = isMapBright();
+  const mapTheme = getMapThemeMode();
 
   nodes.forEach((node) => {
     const pos = worldToScreen(node.x, node.y);
@@ -390,28 +455,38 @@ function drawNodes() {
     ctx.arc(pos.x, pos.y, radius, 0, Math.PI * 2);
 
     if (isHovered) {
-      ctx.fillStyle = '#60a5fa';
-      ctx.shadowColor = '#3b82f6';
-      ctx.shadowBlur = 12;
+      ctx.fillStyle = isBright ? '#2563eb' : '#60a5fa';
+      ctx.shadowColor = isBright ? 'rgba(37, 99, 235, 0.4)' : '#3b82f6';
+      ctx.shadowBlur = 10;
     } else if (isCentral) {
-      ctx.fillStyle = '#8b5cf6';
-      ctx.shadowColor = 'rgba(139, 92, 246, 0.6)';
+      ctx.fillStyle = isBright ? (mapTheme === 'mint-green' ? '#15803d' : '#7c3aed') : '#8b5cf6';
+      ctx.shadowColor = isBright ? 'rgba(124, 58, 237, 0.35)' : 'rgba(139, 92, 246, 0.6)';
       ctx.shadowBlur = 6;
     } else {
-      ctx.fillStyle = '#334155';
+      if (isBright) {
+        if (mapTheme === 'sky-blue') ctx.fillStyle = '#1e3a8a';
+        else if (mapTheme === 'mint-green') ctx.fillStyle = '#064e3b';
+        else ctx.fillStyle = '#334155';
+      } else {
+        ctx.fillStyle = '#334155';
+      }
     }
 
     ctx.fill();
     ctx.lineWidth = 1.5;
-    ctx.strokeStyle = isCentral ? '#c084fc' : '#64748b';
+    ctx.strokeStyle = isCentral ? (isBright ? '#9333ea' : '#c084fc') : (isBright ? '#94a3b8' : '#64748b');
     ctx.stroke();
 
     // Node label if zoom is sufficient
     if (state.view.zoom > 0.8 || isCentral || isHovered) {
-      ctx.fillStyle = isCentral ? '#f3e8ff' : '#94a3b8';
-      ctx.font = `${Math.max(9, Math.round(10 * state.view.zoom))}px 'JetBrains Mono', monospace`;
+      ctx.fillStyle = isBright ? '#0f172a' : (isCentral ? '#f3e8ff' : '#94a3b8');
+      ctx.font = `bold ${Math.max(9, Math.round(10 * state.view.zoom))}px 'JetBrains Mono', monospace`;
       ctx.textAlign = 'center';
       ctx.textBaseline = 'middle';
+      if (isBright) {
+        ctx.shadowColor = 'rgba(255, 255, 255, 0.9)';
+        ctx.shadowBlur = 4;
+      }
       ctx.fillText(node.id, pos.x, pos.y - radius - 7);
     }
     ctx.restore();
@@ -421,6 +496,7 @@ function drawNodes() {
 function drawHospitals() {
   const hospitals = state.mapData.hospitals;
   const isHoveredHosp = state.hoveredEntity && state.hoveredEntity.type === 'hospital';
+  const isLight = isMapBright();
 
   hospitals.forEach((hosp) => {
     const pos = worldToScreen(hosp.coord[0], hosp.coord[1]);
@@ -433,7 +509,7 @@ function drawHospitals() {
     ctx.beginPath();
     ctx.arc(pos.x, pos.y, size / 2, 0, Math.PI * 2);
     ctx.fillStyle = isHovered ? '#dc2626' : '#ef4444';
-    ctx.shadowColor = 'rgba(239, 68, 68, 0.8)';
+    ctx.shadowColor = isLight ? 'rgba(239, 68, 68, 0.4)' : 'rgba(239, 68, 68, 0.8)';
     ctx.shadowBlur = 10;
     ctx.fill();
     ctx.lineWidth = 2;
@@ -448,11 +524,11 @@ function drawHospitals() {
     ctx.fillRect(pos.x - crossL / 2, pos.y - crossW / 2, crossL, crossW);
 
     // Label
-    ctx.fillStyle = '#ffffff';
+    ctx.fillStyle = isLight ? '#991b1b' : '#ffffff';
     ctx.font = `bold ${Math.max(10, Math.round(11 * state.view.zoom))}px Inter, sans-serif`;
     ctx.textAlign = 'center';
     ctx.textBaseline = 'top';
-    ctx.shadowColor = '#000';
+    ctx.shadowColor = isLight ? 'rgba(255, 255, 255, 0.95)' : '#000';
     ctx.shadowBlur = 4;
     ctx.fillText(`BV ${hosp.hospital_id}`, pos.x, pos.y + size / 2 + 3);
     ctx.restore();
@@ -462,6 +538,7 @@ function drawHospitals() {
 function drawCalls() {
   const calls = state.simState.calls || [];
   const pulse = (Math.sin(state.animTime / 180) + 1) / 2; // 0..1 pulse
+  const isLight = isMapBright();
 
   calls.forEach((call) => {
     // Only draw active calls (pending, waiting, at_scene)
@@ -470,9 +547,9 @@ function drawCalls() {
     const pos = worldToScreen(call.coord[0], call.coord[1]);
     const isPending = call.status === 'Yêu cầu xử lý';
 
-    let sevColor = '#fbbf24'; // Level 1
-    if (call.severity === 2) sevColor = '#fb923c'; // Level 2
-    if (call.severity === 3) sevColor = '#ef4444'; // Level 3
+    let sevColor = isLight ? '#d97706' : '#fbbf24'; // Level 1
+    if (call.severity === 2) sevColor = isLight ? '#ea580c' : '#fb923c'; // Level 2
+    if (call.severity === 3) sevColor = isLight ? '#dc2626' : '#ef4444'; // Level 3
 
     ctx.save();
 
@@ -493,15 +570,15 @@ function drawCalls() {
     ctx.beginPath();
     ctx.arc(pos.x, pos.y, baseRadius, 0, Math.PI * 2);
     ctx.fillStyle = sevColor;
-    ctx.shadowColor = sevColor;
-    ctx.shadowBlur = 12;
+    ctx.shadowColor = isLight ? 'rgba(0,0,0,0.1)' : sevColor;
+    ctx.shadowBlur = isLight ? 4 : 12;
     ctx.fill();
     ctx.lineWidth = 2;
     ctx.strokeStyle = '#fff';
     ctx.stroke();
 
     // Text: Severity or Call ID
-    ctx.fillStyle = '#0f172a';
+    ctx.fillStyle = '#ffffff';
     ctx.font = `bold ${Math.max(9, Math.round(10 * state.view.zoom))}px 'JetBrains Mono', monospace`;
     ctx.textAlign = 'center';
     ctx.textBaseline = 'middle';
@@ -509,9 +586,9 @@ function drawCalls() {
     ctx.fillText(`C${call.id}`, pos.x, pos.y);
 
     // Countdown / status pill
-    ctx.fillStyle = '#f8fafc';
-    ctx.font = `600 ${Math.max(9, Math.round(10 * state.view.zoom))}px Inter, sans-serif`;
-    ctx.shadowColor = '#000';
+    ctx.fillStyle = isLight ? '#0f172a' : '#f8fafc';
+    ctx.font = `bold ${Math.max(9, Math.round(10 * state.view.zoom))}px Inter, sans-serif`;
+    ctx.shadowColor = isLight ? 'rgba(255, 255, 255, 0.9)' : '#000';
     ctx.shadowBlur = 4;
     const tag = isPending ? `⏳${call.time_to_deadline}p` : `🚑 #${call.assigned_ambulance_id || ''}`;
     ctx.fillText(tag, pos.x, pos.y - baseRadius - 6);
@@ -613,10 +690,11 @@ function drawAmbulances() {
     ctx.fillText('🚑', pos.x, pos.y - 1);
 
     // Ambulance Number tag
-    ctx.fillStyle = '#ffffff';
+    const isLight = isMapBright();
+    ctx.fillStyle = isLight ? '#0f172a' : '#ffffff';
     ctx.font = `bold ${Math.max(10, Math.round(10 * state.view.zoom))}px 'JetBrains Mono', monospace`;
-    ctx.shadowColor = '#000';
-    ctx.shadowBlur = 5;
+    ctx.shadowColor = isLight ? 'rgba(255, 255, 255, 0.95)' : '#000';
+    ctx.shadowBlur = isLight ? 3 : 5;
     ctx.fillText(`Xe ${amb.id}`, pos.x, pos.y + ambRadius + 7);
 
     ctx.restore();
@@ -685,6 +763,37 @@ function updateUI() {
 
   dom.successRateBar.style.width = `${stats.success_rate}%`;
   dom.successRateText.textContent = `${stats.success_rate}% (${stats.served_calls}/${stats.served_calls + stats.failed_calls})`;
+
+  // Algorithm & Policy Details
+  if (s.active_policy) {
+    state.activePolicy = s.active_policy;
+    if (dom.algoSelect && dom.algoSelect.value !== s.active_policy) {
+      dom.algoSelect.value = s.active_policy;
+    }
+  }
+
+  const pInfo = s.last_policy_info || {};
+  if (dom.algoActiveBadge) {
+    dom.algoActiveBadge.textContent = pInfo.policy_name || s.active_policy || 'Heuristic';
+    if (s.active_policy === 'q_learning') dom.algoActiveBadge.style.background = '#10b981';
+    else if (s.active_policy === 'sarsa') dom.algoActiveBadge.style.background = '#f59e0b';
+    else if (s.active_policy === 'monte_carlo') dom.algoActiveBadge.style.background = '#8b5cf6';
+    else if (s.active_policy === 'random') dom.algoActiveBadge.style.background = '#64748b';
+    else dom.algoActiveBadge.style.background = '#3b82f6';
+  }
+
+  if (dom.algoAuthorText && s.available_policies) {
+    const curPolicy = s.available_policies.find(p => p.id === s.active_policy);
+    if (curPolicy) {
+      dom.algoAuthorText.textContent = curPolicy.author || 'Nhóm';
+      if (dom.algoTypeText) dom.algoTypeText.textContent = curPolicy.type || '';
+    }
+  }
+
+  if (dom.algoDecisionText) {
+    dom.algoDecisionText.textContent = pInfo.action_description || 'Đang chờ quyết định';
+    dom.algoDecisionText.title = pInfo.action_description || '';
+  }
 
   // Logs
   if (s.recent_log) {
@@ -835,13 +944,13 @@ async function stepSimulation(count = 1) {
       res = await fetch('/api/step', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ auto_dispatch: state.autoDispatch }),
+        body: JSON.stringify({ auto_dispatch: state.autoDispatch, policy: state.activePolicy }),
       });
     } else {
       res = await fetch('/api/step_multi', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ count, auto_dispatch: state.autoDispatch }),
+        body: JSON.stringify({ count, auto_dispatch: state.autoDispatch, policy: state.activePolicy }),
       });
     }
 
@@ -975,10 +1084,172 @@ function setupEventListeners() {
     dom.soundIcon.textContent = state.soundEnabled ? '🔊' : '🔇';
   });
 
+  // Dark / Light Theme Mode Toggle
+  function setThemeMode(isLight) {
+    if (isLight) {
+      document.body.classList.remove('dark-theme');
+      document.body.classList.add('light-theme');
+      if (dom.themeIcon) dom.themeIcon.textContent = '🌙';
+      if (dom.themeLabel) dom.themeLabel.textContent = 'Tối';
+      localStorage.setItem('ambulance_theme_mode', 'light');
+    } else {
+      document.body.classList.remove('light-theme');
+      document.body.classList.add('dark-theme');
+      if (dom.themeIcon) dom.themeIcon.textContent = '☀️';
+      if (dom.themeLabel) dom.themeLabel.textContent = 'Sáng';
+      localStorage.setItem('ambulance_theme_mode', 'dark');
+    }
+  }
+
+  // Khởi tạo theme từ localStorage
+  const savedTheme = localStorage.getItem('ambulance_theme_mode');
+  if (savedTheme === 'light') {
+    setThemeMode(true);
+  } else {
+    setThemeMode(false);
+  }
+
+  if (dom.btnThemeToggle) {
+    dom.btnThemeToggle.addEventListener('click', () => {
+      const isCurrentlyLight = document.body.classList.contains('light-theme');
+      setThemeMode(!isCurrentlyLight);
+    });
+  }
+
+  // Map Canvas Color Themes (Đổi màu sáng riêng cho khu vực đồ thị: Xanh da trời, Xanh lá cây, Sáng dịu, Tối)
+  function setMapCanvasTheme(themeName) {
+    state.mapCanvasTheme = themeName || 'sky-blue';
+    const wrapper = dom.canvasWrapper;
+    wrapper.classList.remove('map-theme-sky-blue', 'map-theme-mint-green', 'map-theme-slate-light', 'map-theme-dark');
+    wrapper.classList.add(`map-theme-${state.mapCanvasTheme}`);
+    if (dom.mapCanvasTheme && dom.mapCanvasTheme.value !== state.mapCanvasTheme) {
+      dom.mapCanvasTheme.value = state.mapCanvasTheme;
+    }
+    localStorage.setItem('ambulance_map_canvas_theme', state.mapCanvasTheme);
+  }
+
+  // Khởi tạo màu nền khu đồ thị
+  setMapCanvasTheme(state.mapCanvasTheme);
+
+  if (dom.mapCanvasTheme) {
+    dom.mapCanvasTheme.addEventListener('change', (e) => {
+      setMapCanvasTheme(e.target.value);
+    });
+  }
+
+  // Right Sidebar Toggle (Bật / Tắt hiển thị cột thông tin bên phải)
+  function toggleSidebar(forceState) {
+    if (forceState !== undefined) {
+      state.sidebarCollapsed = !forceState;
+    } else {
+      state.sidebarCollapsed = !state.sidebarCollapsed;
+    }
+
+    if (state.sidebarCollapsed) {
+      if (dom.sidebarSection) dom.sidebarSection.classList.add('collapsed');
+      if (dom.btnToggleSidebar) {
+        dom.btnToggleSidebar.textContent = '📋 Cột phải: Tắt';
+        dom.btnToggleSidebar.classList.remove('active');
+      }
+      if (dom.btnSidebarCollapse) {
+        dom.btnSidebarCollapse.textContent = '‹';
+        dom.btnSidebarCollapse.title = 'Hiện cột thông tin bên phải (Phím B)';
+      }
+    } else {
+      if (dom.sidebarSection) dom.sidebarSection.classList.remove('collapsed');
+      if (dom.btnToggleSidebar) {
+        dom.btnToggleSidebar.textContent = '📋 Cột phải: Bật';
+        dom.btnToggleSidebar.classList.add('active');
+      }
+      if (dom.btnSidebarCollapse) {
+        dom.btnSidebarCollapse.textContent = '›';
+        dom.btnSidebarCollapse.title = 'Ẩn cột thông tin bên phải (Phím B)';
+      }
+    }
+    localStorage.setItem('ambulance_sidebar_collapsed', state.sidebarCollapsed);
+    setTimeout(() => {
+      resizeCanvas();
+      fitMapToCanvas();
+    }, 160);
+  }
+
+  // Khởi tạo trạng thái cột bên phải từ localStorage
+  toggleSidebar(!state.sidebarCollapsed);
+
+  if (dom.btnToggleSidebar) {
+    dom.btnToggleSidebar.addEventListener('click', () => toggleSidebar());
+  }
+  if (dom.btnSidebarCollapse) {
+    dom.btnSidebarCollapse.addEventListener('click', () => toggleSidebar());
+  }
+
   // Export Log
   dom.btnExportLog.addEventListener('click', () => {
     window.open('/api/log_export', '_blank');
   });
+
+  // Dispatch mode & algorithm policy selector
+  if (dom.algoSelect) {
+    dom.algoSelect.addEventListener('change', async (e) => {
+      state.activePolicy = e.target.value;
+      try {
+        const res = await fetch('/api/set_policy', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ policy: state.activePolicy }),
+        });
+        state.simState = await res.json();
+        updateUI();
+      } catch (err) {
+        console.error('Lỗi chuyển thuật toán:', err);
+      }
+    });
+  }
+
+  // Benchmark Modal
+  if (dom.btnBenchmark) {
+    dom.btnBenchmark.addEventListener('click', () => {
+      dom.benchmarkModal.style.display = 'flex';
+    });
+  }
+  if (dom.benchModalCloseBtn) {
+    dom.benchModalCloseBtn.addEventListener('click', () => {
+      dom.benchmarkModal.style.display = 'none';
+    });
+  }
+  if (dom.btnBenchClose) {
+    dom.btnBenchClose.addEventListener('click', () => {
+      dom.benchmarkModal.style.display = 'none';
+    });
+  }
+
+  if (dom.btnRunBenchmark) {
+    dom.btnRunBenchmark.addEventListener('click', async () => {
+      const episodes = parseInt(dom.benchEpisodes.value, 10) || 2;
+      dom.btnRunBenchmark.disabled = true;
+      dom.benchLoading.style.display = 'block';
+      dom.benchResultsContainer.style.display = 'none';
+
+      try {
+        const res = await fetch('/api/benchmark', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            policies: ['heuristic', 'q_learning', 'sarsa', 'monte_carlo'],
+            num_episodes: episodes,
+          }),
+        });
+        const benchData = await res.json();
+        renderBenchmarkCards(benchData.results);
+        dom.benchResultsContainer.style.display = 'block';
+      } catch (err) {
+        alert('Lỗi khi chạy benchmark: ' + err.message);
+      } finally {
+        dom.benchLoading.style.display = 'none';
+        dom.btnRunBenchmark.disabled = false;
+      }
+    });
+  }
 
   // Dispatch mode toggle
   dom.modeAuto.addEventListener('click', () => {
@@ -1002,6 +1273,32 @@ function setupEventListeners() {
     renderAmbulancesList(state.simState.ambulances);
   });
 
+  // Map Legend Toggle (Ẩn / Hiện bảng Chú thích bản đồ)
+  const toggleLegend = (forceShow) => {
+    if (!dom.mapLegend) return;
+    const isHidden = dom.mapLegend.classList.contains('hidden');
+    const shouldShow = forceShow !== undefined ? forceShow : isHidden;
+
+    if (shouldShow) {
+      dom.mapLegend.classList.remove('hidden');
+      if (dom.btnToggleLegend) dom.btnToggleLegend.classList.add('active');
+    } else {
+      dom.mapLegend.classList.add('hidden');
+      if (dom.btnToggleLegend) dom.btnToggleLegend.classList.remove('active');
+    }
+  };
+
+  if (dom.btnToggleLegend) {
+    dom.btnToggleLegend.addEventListener('click', () => toggleLegend());
+  }
+
+  if (dom.legendCloseBtn) {
+    dom.legendCloseBtn.addEventListener('click', (e) => {
+      e.stopPropagation();
+      toggleLegend(false);
+    });
+  }
+
   // Map Zoom & Pan
   dom.btnZoomIn.addEventListener('click', () => {
     state.view.zoom = Math.min(state.view.maxZoom, state.view.zoom * 1.25);
@@ -1010,6 +1307,50 @@ function setupEventListeners() {
     state.view.zoom = Math.max(state.view.minZoom, state.view.zoom / 1.25);
   });
   dom.btnZoomFit.addEventListener('click', fitMapToCanvas);
+
+  // Fullscreen Mode Toggle (Hỗ trợ toàn màn hình)
+  function toggleFullScreen() {
+    if (!document.fullscreenElement) {
+      document.documentElement.requestFullscreen().catch((err) => {
+        console.warn('Lỗi khi mở Fullscreen:', err);
+      });
+    } else {
+      if (document.exitFullscreen) {
+        document.exitFullscreen().catch((err) => {
+          console.warn('Lỗi khi thoát Fullscreen:', err);
+        });
+      }
+    }
+  }
+
+  function updateFullScreenUI() {
+    const isFS = !!document.fullscreenElement;
+    if (dom.btnFullscreen) {
+      dom.btnFullscreen.textContent = isFS ? '🗗 Thu nhỏ' : '⛶ Toàn màn hình';
+      if (isFS) dom.btnFullscreen.classList.add('active');
+      else dom.btnFullscreen.classList.remove('active');
+    }
+    if (dom.btnFullscreenHeader) {
+      const fsIcon = document.getElementById('fs-header-icon');
+      const fsLabel = document.getElementById('fs-header-label');
+      if (fsIcon) fsIcon.textContent = isFS ? '🗗' : '⛶';
+      if (fsLabel) fsLabel.textContent = isFS ? 'Thu Nhỏ' : 'Toàn Màn Hình';
+      if (isFS) dom.btnFullscreenHeader.classList.add('active');
+      else dom.btnFullscreenHeader.classList.remove('active');
+    }
+    setTimeout(() => {
+      resizeCanvas();
+      fitMapToCanvas();
+    }, 150);
+  }
+
+  if (dom.btnFullscreen) {
+    dom.btnFullscreen.addEventListener('click', toggleFullScreen);
+  }
+  if (dom.btnFullscreenHeader) {
+    dom.btnFullscreenHeader.addEventListener('click', toggleFullScreen);
+  }
+  document.addEventListener('fullscreenchange', updateFullScreenUI);
 
   // Canvas Mouse Interactions
   dom.canvas.addEventListener('mousedown', (e) => {
@@ -1115,15 +1456,88 @@ function setupEventListeners() {
     resetSimulation(newCfg);
   });
 
-  // Keyboard Shortcuts (Space for Play/Pause, Arrow Right for Step)
+  // Algorithm selection
+  if (dom.algoSelect) {
+    dom.algoSelect.addEventListener('change', async (e) => {
+      state.activePolicy = e.target.value;
+      try {
+        const res = await fetch('/api/set_policy', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ policy: state.activePolicy }),
+        });
+        state.simState = await res.json();
+        updateUI();
+      } catch (err) {
+        console.error('Lỗi khi đổi thuật toán:', err);
+      }
+    });
+  }
+
+  // Benchmark Modal open/close
+  if (dom.btnBenchmark) {
+    dom.btnBenchmark.addEventListener('click', () => {
+      dom.benchmarkModal.style.display = 'flex';
+    });
+  }
+  if (dom.benchModalCloseBtn) {
+    dom.benchModalCloseBtn.addEventListener('click', () => {
+      dom.benchmarkModal.style.display = 'none';
+    });
+  }
+  if (dom.btnBenchClose) {
+    dom.btnBenchClose.addEventListener('click', () => {
+      dom.benchmarkModal.style.display = 'none';
+    });
+  }
+
+  // Run Benchmark
+  if (dom.btnRunBenchmark) {
+    dom.btnRunBenchmark.addEventListener('click', async () => {
+      dom.btnRunBenchmark.disabled = true;
+      dom.benchLoading.style.display = 'block';
+      dom.benchResultsContainer.style.display = 'none';
+
+      try {
+        const episodes = parseInt(dom.benchEpisodes.value, 10) || 2;
+        const res = await fetch('/api/benchmark', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            policies: ['heuristic', 'q_learning', 'sarsa', 'monte_carlo'],
+            num_episodes: episodes,
+          }),
+        });
+        const benchData = await res.json();
+        if (benchData && benchData.results) {
+          renderBenchmarkCards(benchData.results);
+          dom.benchResultsContainer.style.display = 'block';
+        }
+      } catch (err) {
+        console.error('Lỗi khi chạy benchmark:', err);
+        alert('Lỗi khi chạy đối chuẩn: ' + err.message);
+      } finally {
+        dom.benchLoading.style.display = 'none';
+        dom.btnRunBenchmark.disabled = false;
+      }
+    });
+  }
+
+  // Keyboard Shortcuts (Space for Play/Pause, Arrow Right for Step, F for Fullscreen, B for Sidebar)
   window.addEventListener('keydown', (e) => {
-    if (e.target.tagName === 'INPUT') return;
+    if (e.target.tagName === 'INPUT' || e.target.tagName === 'SELECT') return;
     if (e.code === 'Space') {
       e.preventDefault();
       togglePlayback();
     } else if (e.code === 'ArrowRight') {
       e.preventDefault();
       stepSimulation(1);
+    } else if (e.key === 'f' || e.key === 'F') {
+      e.preventDefault();
+      toggleFullScreen();
+    } else if (e.key === 'b' || e.key === 'B') {
+      e.preventDefault();
+      toggleSidebar();
     }
   });
 }
@@ -1141,6 +1555,50 @@ function updateManualBanner() {
         'Chế độ thủ công: Hãy CLICK chọn 1 xe cứu thương đang RẢNH (IDLE).';
     }
   }
+}
+
+function renderBenchmarkCards(results) {
+  if (!dom.benchCards || !results) return;
+  dom.benchCards.innerHTML = '';
+
+  Object.values(results).forEach((r) => {
+    const card = document.createElement('div');
+    card.className = 'bench-card';
+    card.style.borderLeft = `4px solid ${r.badge_color || '#3b82f6'}`;
+
+    card.innerHTML = `
+      <div class="bench-card-header">
+        <span class="bench-card-title" style="color: ${r.badge_color || '#fff'}">${r.name}</span>
+        <span class="badge" style="background: ${r.badge_color || '#3b82f6'}; color: #fff; font-size: 10px;">${r.type}</span>
+      </div>
+      <div style="font-size: 10px; color: var(--text-dim); margin-bottom: 4px;">Nguồn: ${r.author}</div>
+      <div class="bench-metric-row">
+        <span>Tỷ lệ phục vụ:</span>
+        <span class="bench-metric-val text-success font-bold">${r.mean_served_rate}%</span>
+      </div>
+      <div class="bench-metric-row">
+        <span>Phục vụ TB:</span>
+        <span class="bench-metric-val">${r.mean_served_calls} ca (${r.mean_perfect_calls} ★)</span>
+      </div>
+      <div class="bench-metric-row">
+        <span>Thất bại TB:</span>
+        <span class="bench-metric-val text-danger">${r.mean_failed_calls} ca</span>
+      </div>
+      <div class="bench-metric-row">
+        <span>Điểm thưởng (Reward):</span>
+        <span class="bench-metric-val ${r.mean_reward >= 0 ? 'text-success' : 'text-danger'}">${r.mean_reward}</span>
+      </div>
+      <div class="bench-metric-row">
+        <span>Thời gian phản hồi TB:</span>
+        <span class="bench-metric-val">${r.mean_response_time}p</span>
+      </div>
+      <div class="bench-metric-row">
+        <span>Tổng quãng đường TB:</span>
+        <span class="bench-metric-val">${r.mean_distance_km} km</span>
+      </div>
+    `;
+    dom.benchCards.appendChild(card);
+  });
 }
 
 // Find entity at screen coordinates

@@ -27,6 +27,7 @@ from dispatch_env import (
     DEFAULT_SEED,
 )
 from dispatch_env.types import AmbulanceStatus, CallStatus
+from dispatch_env.policy_manager import PolicyManager
 
 
 class AmbulanceDispatchDesktopApp(tk.Tk):
@@ -58,6 +59,7 @@ class AmbulanceDispatchDesktopApp(tk.Tk):
             seed=self.seed,
         )
 
+        self.policy_manager = PolicyManager()
         self.is_running = False
         self.speed_ms = 400
         self.done = False
@@ -178,6 +180,20 @@ class AmbulanceDispatchDesktopApp(tk.Tk):
             command=self.reset_sim,
         )
         reset_btn.pack(side=tk.LEFT, padx=4)
+
+        # Thuật toán điều phối
+        algo_lbl = tk.Label(ctrl_bar, text="Thuật toán:", bg="#1e293b", fg="#94a3b8", font=("Segoe UI", 9))
+        algo_lbl.pack(side=tk.LEFT, padx=(12, 4))
+        self.policy_var = tk.StringVar(value="heuristic")
+        self.policy_cb = ttk.Combobox(
+            ctrl_bar,
+            textvariable=self.policy_var,
+            values=["heuristic", "q_learning", "sarsa", "monte_carlo", "random"],
+            state="readonly",
+            width=13,
+            font=("Segoe UI", 9),
+        )
+        self.policy_cb.pack(side=tk.LEFT, padx=2)
 
         # Tốc độ
         speed_lbl = tk.Label(ctrl_bar, text="Tốc độ:", bg="#1e293b", fg="#94a3b8")
@@ -555,10 +571,11 @@ class AmbulanceDispatchDesktopApp(tk.Tk):
         if self.done:
             return
 
+        pol = self.policy_var.get() if hasattr(self, "policy_var") else "heuristic"
         for _ in range(steps):
             if self.done:
                 break
-            obs, r, done, info = self.env.step(auto_dispatch=True)
+            obs, r, done, info, desc = self.policy_manager.execute_step(pol, self.env)
             self.done = done
 
         self.redraw_canvas()

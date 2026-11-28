@@ -59,6 +59,17 @@
       </div>
 
       <div class="header-buttons">
+        <button id="btn-benchmark" class="btn btn-secondary" title="So sánh đối chuẩn 4 thuật toán trên cùng tập Seed">
+          <span>📊 So Sánh Thuật Toán</span>
+        </button>
+        <button id="btn-theme-toggle" class="icon-btn" title="Chuyển đổi chế độ Sáng / Tối (Dark / Light Mode)">
+          <span id="theme-icon">☀️</span>
+          <span id="theme-label" style="font-size: 11px; margin-left: 3px; font-weight: 600;">Sáng</span>
+        </button>
+        <button id="btn-fullscreen-header" class="icon-btn" title="Chế độ toàn màn hình (Full Screen)">
+          <span id="fs-header-icon">⛶</span>
+          <span id="fs-header-label" style="font-size: 11px; margin-left: 3px; font-weight: 600;">Toàn Màn Hình</span>
+        </button>
         <button id="btn-sound" class="icon-btn" title="Bật/Tắt âm thanh hiệu ứng">
           <span id="sound-icon">🔊</span>
         </button>
@@ -99,17 +110,36 @@
         </div>
 
         <div class="toolbar-group mode-group">
-          <span class="label">Chế độ điều phối:</span>
+          <span class="label">Thuật toán:</span>
+          <select id="algo-select" class="algo-select" title="Chọn thuật toán điều phối tích hợp của nhóm">
+            <option value="heuristic" selected>⚡ Heuristic (Baseline)</option>
+            <option value="q_learning">🧠 Q-Learning (Off-policy)</option>
+            <option value="sarsa">🎯 SARSA (On-policy)</option>
+            <option value="monte_carlo">🎲 Monte Carlo (First-Visit)</option>
+            <option value="random">🔀 Ngẫu Nhiên (Random)</option>
+          </select>
           <div class="toggle-switch">
-            <button id="mode-auto" class="toggle-btn active">🤖 Tự động (MDP)</button>
+            <button id="mode-auto" class="toggle-btn active">🤖 Tự động</button>
             <button id="mode-manual" class="toggle-btn">✋ Thủ công</button>
           </div>
         </div>
 
         <div class="toolbar-group map-tools">
+          <div class="map-theme-pill-group" style="display:flex; align-items:center; gap:5px;">
+            <span class="label" style="font-size: 11px;">🎨 Nền đồ thị:</span>
+            <select id="map-canvas-theme" class="mini-select" title="Đổi màu nền sáng riêng cho khu vực đồ thị">
+              <option value="sky-blue" selected>🌊 Xanh Da Trời</option>
+              <option value="mint-green">🌿 Xanh Lá Cây</option>
+              <option value="slate-light">☀️ Sáng Dịu (Slate)</option>
+              <option value="dark">🌙 Ban Đêm (Tối)</option>
+            </select>
+          </div>
+          <button id="btn-toggle-legend" class="mini-btn active" title="Bật/Tắt bảng Chú thích bản đồ">🗺️ Chú thích</button>
           <button id="btn-zoom-in" class="mini-btn" title="Phóng to">+</button>
           <button id="btn-zoom-out" class="mini-btn" title="Thu nhỏ">-</button>
           <button id="btn-zoom-fit" class="mini-btn" title="Vừa màn hình">⛶ Vừa</button>
+          <button id="btn-fullscreen" class="mini-btn" title="Bật/Tắt chế độ Toàn màn hình (Phím F hoặc F11)">⛶ Toàn màn hình</button>
+          <button id="btn-toggle-sidebar" class="mini-btn active" title="Bật/Tắt hiển thị cột thông tin bên phải (Phím B)">📋 Cột phải: Bật</button>
         </div>
       </div>
 
@@ -117,9 +147,15 @@
       <div class="canvas-wrapper" id="canvas-wrapper">
         <canvas id="map-canvas"></canvas>
 
+        <!-- Floating Sidebar Edge Collapse Button -->
+        <button id="btn-sidebar-collapse" class="sidebar-edge-toggle" title="Ẩn/Hiện cột thông tin bên phải (Phím B)">›</button>
+
         <!-- Floating Map Legend -->
-        <div class="map-legend">
-          <div class="legend-title">CHÚ THÍCH BẢN ĐỒ</div>
+        <div class="map-legend" id="map-legend">
+          <div class="legend-header">
+            <div class="legend-title">CHÚ THÍCH BẢN ĐỒ</div>
+            <button id="legend-close-btn" class="legend-close" title="Ẩn chú thích (Bấm lại nút '🗺️ Chú thích' trên thanh công cụ để mở)">×</button>
+          </div>
           <div class="legend-grid">
             <div class="legend-group">
               <span class="group-title">Giao thông:</span>
@@ -204,6 +240,29 @@
 
       <!-- Tab 2: MDP & KPIs -->
       <div class="tab-content" id="tab-mdp">
+        <!-- Active Algorithm Card -->
+        <div class="panel-box">
+          <div class="panel-header">
+            <h3>THUẬT TOÁN ĐIỀU PHỐI ĐANG CHẠY</h3>
+            <span class="badge" id="algo-active-badge" style="background: #3b82f6;">Heuristic</span>
+          </div>
+          <div class="reward-breakdown-list">
+            <div class="reward-row">
+              <span class="reward-name">Mô hình thuật toán:</span>
+              <span class="reward-val text-success" id="algo-author-text">Nhóm / Baseline</span>
+            </div>
+            <div class="reward-row">
+              <span class="reward-name">Phân loại & Cơ chế:</span>
+              <span class="reward-val" id="algo-type-text">Rule-based Greedy</span>
+            </div>
+            <div class="reward-divider"></div>
+            <div class="reward-row font-bold">
+              <span>Quyết định bước vừa qua:</span>
+              <span id="algo-decision-text" class="text-info code-font" style="font-size:12.5px; max-width: 230px; text-align: right; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;">Khởi tạo hệ thống</span>
+            </div>
+          </div>
+        </div>
+
         <!-- Reward Metrics -->
         <div class="panel-box">
           <div class="panel-header">
@@ -340,6 +399,89 @@
       <div class="modal-footer">
         <button id="btn-modal-cancel" class="btn btn-secondary">Hủy</button>
         <button id="btn-modal-save" class="btn btn-primary">Áp dụng & Khởi động lại</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- Benchmark Comparison Modal -->
+  <div class="modal-backdrop" id="benchmark-modal" style="display: none;">
+    <div class="modal-card" style="max-width: 860px;">
+      <div class="modal-header">
+        <h2>📊 SO SÁNH ĐỐI CHUẨN 4 THUẬT TOÁN (BENCHMARK)</h2>
+        <button class="modal-close" id="bench-modal-close-btn">×</button>
+      </div>
+      <div class="modal-body">
+        <p style="color: var(--text-muted); margin-bottom: 14px; font-size: 13px; line-height: 1.6;">
+          Hệ thống chạy đánh giá độc lập và công bằng giữa 4 thuật toán trên các tập Seed giống nhau, so sánh tỷ lệ phục vụ thành công, số ca hoàn hảo, điểm thưởng tích lũy (Reward), quãng đường di chuyển và thời gian đáp ứng trung bình.
+        </p>
+
+        <div style="display: flex; gap: 12px; align-items: center; background: rgba(0,0,0,0.25); padding: 10px 14px; border-radius: var(--radius-sm); border: 1px solid var(--border-color); margin-bottom: 16px;">
+          <label style="font-size: 12px; font-weight: 600; color: var(--text-main);">Số lượt chạy (Episodes/Seed):</label>
+          <select id="bench-episodes" class="algo-select" style="width: 120px;">
+            <option value="1">1 Episode</option>
+            <option value="2" selected>2 Episodes</option>
+            <option value="3">3 Episodes</option>
+          </select>
+
+          <button id="btn-run-benchmark" class="btn btn-primary" style="margin-left: auto;">
+            <span>🚀 Bắt Đầu Đánh Giá</span>
+          </button>
+        </div>
+
+        <div id="bench-loading" style="display: none; text-align: center; padding: 30px; color: #38bdf8; font-weight: 600;">
+          <div class="status-dot pulse" style="display: inline-block; margin-right: 8px;"></div>
+          <span>Đang chạy mô phỏng đối chuẩn 4 thuật toán, vui lòng chờ trong giây lát...</span>
+        </div>
+
+        <div id="bench-results-container" style="display: block;">
+          <div class="bench-cards-grid" id="bench-cards">
+            <!-- Dynamic algorithm benchmark cards -->
+          </div>
+        </div>
+      </div>
+      <div class="modal-footer">
+        <button id="btn-bench-close" class="btn btn-secondary">Đóng</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- Benchmark Comparison Modal -->
+  <div class="modal-backdrop" id="benchmark-modal" style="display: none;">
+    <div class="modal-card" style="max-width: 860px; width: 92%;">
+      <div class="modal-header">
+        <h2>📊 SO SÁNH ĐỐI CHUẨN 4 THUẬT TOÁN (BENCHMARK)</h2>
+        <button class="modal-close" id="bench-modal-close-btn">×</button>
+      </div>
+      <div class="modal-body">
+        <p style="color: var(--text-muted); margin-bottom: 14px; font-size: 12px; line-height: 1.6;">
+          Đánh giá đối chuẩn công bằng giữa <strong>4 thuật toán</strong> (Heuristic, Q-Learning, SARSA, Monte Carlo) trên cùng tập hạt giống kịch bản (seeds), so sánh tỷ lệ cứu thành công, số ca thất bại, ca hoàn hảo, tổng điểm thưởng (Reward) và thời gian phản hồi trung bình.
+        </p>
+
+        <div style="display: flex; gap: 12px; align-items: center; margin-bottom: 16px; background: rgba(255,255,255,0.03); padding: 10px 14px; border-radius: var(--radius-sm); border: 1px solid var(--border-color);">
+          <label style="font-size: 12px; font-weight: 600; color: var(--text-muted);">Số episode đánh giá:</label>
+          <select id="bench-episodes" class="algo-select" style="width: 120px;">
+            <option value="1">1 Episode</option>
+            <option value="2" selected>2 Episodes</option>
+            <option value="3">3 Episodes</option>
+          </select>
+          <button id="btn-run-benchmark" class="btn btn-primary" style="margin-left: auto;">
+            <span>🚀 Bắt đầu Chạy Đối Chuẩn</span>
+          </button>
+        </div>
+
+        <div id="bench-loading" style="display: none; text-align: center; padding: 30px; color: #38bdf8;">
+          <div class="status-dot pulse" style="display: inline-block; margin-right: 8px;"></div>
+          <span style="font-size: 13px; font-weight: 600;">Đang chạy mô phỏng và thu thập KPI đối chuẩn cho 4 thuật toán... Vui lòng đợi trong giây lát!</span>
+        </div>
+
+        <div id="bench-results-container" style="display: none;">
+          <div class="bench-cards-grid" id="bench-cards">
+            <!-- Dynamic comparison cards injected here -->
+          </div>
+        </div>
+      </div>
+      <div class="modal-footer">
+        <button id="btn-bench-close" class="btn btn-secondary">Đóng</button>
       </div>
     </div>
   </div>

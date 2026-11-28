@@ -39,6 +39,8 @@ from dispatch_env import (
     DEFAULT_SEED,
 )
 from dispatch_env.types import AmbulanceStatus, CallStatus
+from dispatch_env.policy_manager import PolicyManager
+from dispatch_env.policy_manager import PolicyManager
 
 
 class SimulationManager:
@@ -63,7 +65,27 @@ class SimulationManager:
             "seed": seed,
         }
         self.history_logs: List[str] = []
+        self.policy_manager = PolicyManager()
+        self.active_policy = "heuristic"
+        self.last_policy_info: Dict[str, Any] = {
+            "policy_id": "heuristic",
+            "policy_name": "Heuristic (Baseline)",
+            "action_description": "Khởi tạo môi trường",
+        }
         self._init_env()
+
+    def set_policy(self, policy: str) -> None:
+        with self.lock:
+            self.active_policy = (policy or "heuristic").lower()
+            pol_info = next(
+                (p for p in self.policy_manager.get_available_policies() if p["id"] == self.active_policy),
+                {"name": self.active_policy},
+            )
+            self.last_policy_info = {
+                "policy_id": self.active_policy,
+                "policy_name": pol_info.get("name", self.active_policy),
+                "action_description": f"Chuyển sang thuật toán {pol_info.get('name', self.active_policy)}",
+            }
 
     def _init_env(self) -> None:
         cfg = self.config
@@ -92,30 +114,79 @@ class SimulationManager:
             self._init_env()
             return self.get_state_locked()
 
-    def step(self, auto_dispatch: bool = True, action: Optional[Any] = None) -> Dict[str, Any]:
+    def step(
+        self,
+        auto_dispatch: bool = True,
+        action: Optional[Any] = None,
+        policy: Optional[str] = None,
+    ) -> Dict[str, Any]:
         with self.lock:
             if self.done:
                 return self.get_state_locked()
 
+            if policy:
+                self.active_policy = policy.lower()
+
             # Xử lý hành động thủ công nếu có
             if action is not None and not auto_dispatch:
                 obs, reward, done, info = self.env.step(action=action, auto_dispatch=False)
+                self.last_policy_info = {
+                    "policy_id": "manual",
+                    "policy_name": "Thủ công (Manual)",
+                    "action_description": f"Phân công thủ công: {action}",
+                }
+            elif not auto_dispatch:
+                obs, reward, done, info = self.env.step(action=None, auto_dispatch=False)
+                self.last_policy_info = {
+                    "policy_id": "manual",
+                    "policy_name": "Thủ công (Manual)",
+                    "action_description": "Chờ 1 phút (No-op)",
+                }
             else:
-                obs, reward, done, info = self.env.step(auto_dispatch=True)
+                # Chạy theo thuật toán đã chọn trong PolicyManager
+                obs, reward, done, info, desc = self.policy_manager.execute_step(
+                    self.active_policy, self.env
+                )
+                self.last_policy_info = {
+                    "policy_id": self.active_policy,
+                    "policy_name": info.get("policy_name", self.active_policy),
+                    "action_description": desc,
+                }
 
             self.done = done
             log_str = self.env.format_log_step()
             self.history_logs.append(log_str)
             return self.get_state_locked()
 
-    def step_multi(self, count: int = 10, auto_dispatch: bool = True) -> Dict[str, Any]:
+    def step_multi(
+        self,
+        count: int = 10,
+        auto_dispatch: bool = True,
+        policy: Optional[str] = None,
+    ) -> Dict[str, Any]:
         with self.lock:
+            if policy:
+                self.active_policy = policy.lower()
+            last_desc = ""
             for _ in range(max(1, count)):
                 if self.done:
                     break
-                obs, reward, done, info = self.env.step(auto_dispatch=auto_dispatch)
+                if not auto_dispatch:
+                    obs, reward, done, info = self.env.step(action=None, auto_dispatch=False)
+                    last_desc = "Chờ 1 phút"
+                else:
+                    obs, reward, done, info, last_desc = self.policy_manager.execute_step(
+                        self.active_policy, self.env
+                    )
                 self.done = done
                 self.history_logs.append(self.env.format_log_step())
+
+            if not self.done:
+                self.last_policy_info = {
+                    "policy_id": self.active_policy,
+                    "policy_name": self.active_policy,
+                    "action_description": last_desc,
+                }
             return self.get_state_locked()
 
     def get_static_map(self) -> Dict[str, Any]:
@@ -335,6 +406,9 @@ class SimulationManager:
             "last_decoded_action": [list(p) for p in env.last_decoded_action],
             "valid_action_count": env.last_valid_action_count,
             "valid_action_samples": valid_actions_summary[:10],
+            "active_policy": self.active_policy,
+            "available_policies": self.policy_manager.get_available_policies(),
+            "last_policy_info": getattr(self, "last_policy_info", {}),
         }
 
     def get_full_log(self) -> str:
@@ -381,6 +455,16 @@ class DispatchRequestHandler(BaseHTTPRequestHandler):
             self.wfile.write(json.dumps(data, ensure_ascii=False).encode("utf-8"))
             return
 
+        if path == "/api/policies":
+            with sim_manager.lock:
+                data = {
+                    "active_policy": sim_manager.active_policy,
+                    "policies": sim_manager.policy_manager.get_available_policies(),
+                }
+            self._set_headers("application/json")
+            self.wfile.write(json.dumps(data, ensure_ascii=False).encode("utf-8"))
+            return
+
         if path == "/api/log_export":
             full_log = sim_manager.get_full_log()
             self.send_response(200)
@@ -423,7 +507,8 @@ class DispatchRequestHandler(BaseHTTPRequestHandler):
         if path == "/api/step":
             auto_dispatch = req_data.get("auto_dispatch", True)
             action = req_data.get("action", None)
-            res = sim_manager.step(auto_dispatch=auto_dispatch, action=action)
+            policy = req_data.get("policy", None)
+            res = sim_manager.step(auto_dispatch=auto_dispatch, action=action, policy=policy)
             self._set_headers("application/json")
             self.wfile.write(json.dumps(res, ensure_ascii=False).encode("utf-8"))
             return
@@ -431,9 +516,32 @@ class DispatchRequestHandler(BaseHTTPRequestHandler):
         if path == "/api/step_multi":
             count = int(req_data.get("count", 10))
             auto_dispatch = req_data.get("auto_dispatch", True)
-            res = sim_manager.step_multi(count=count, auto_dispatch=auto_dispatch)
+            policy = req_data.get("policy", None)
+            res = sim_manager.step_multi(count=count, auto_dispatch=auto_dispatch, policy=policy)
             self._set_headers("application/json")
             self.wfile.write(json.dumps(res, ensure_ascii=False).encode("utf-8"))
+            return
+
+        if path == "/api/set_policy":
+            policy = req_data.get("policy", "heuristic")
+            sim_manager.set_policy(policy)
+            res = sim_manager.get_state()
+            self._set_headers("application/json")
+            self.wfile.write(json.dumps(res, ensure_ascii=False).encode("utf-8"))
+            return
+
+        if path == "/api/benchmark":
+            policies = req_data.get("policies", ["heuristic", "q_learning", "sarsa", "monte_carlo"])
+            num_episodes = int(req_data.get("num_episodes", 2))
+            seeds = req_data.get("seeds", None)
+            bench_res = sim_manager.policy_manager.run_benchmark(
+                policies=policies,
+                num_episodes=num_episodes,
+                seeds=seeds,
+                config=sim_manager.config,
+            )
+            self._set_headers("application/json")
+            self.wfile.write(json.dumps(bench_res, ensure_ascii=False).encode("utf-8"))
             return
 
         if path == "/api/reset":
