@@ -15,7 +15,7 @@ from dispatch_env.sarsa_state import (
     StateKey,
     encode_sarsa_state,
 )
-from dispatch_env.types import AmbulanceStatus, CallStatus, REWARD_CONFIG
+from dispatch_env.types import AmbulanceStatus
 DISPATCH_Q_INITIAL = 1.0
 NO_OP_Q_INITIAL = -1.0
 DISPATCH_SHAPING_SCALE = 10.0
@@ -303,6 +303,11 @@ class SarsaAgent:
             )
         return actions
 
+    @staticmethod
+    def _initial_q_value(action: int) -> float:
+        # [Pseudocode: Step 1] Initialize Q(s, a) consistently for unvisited (s, a)
+        return NO_OP_Q_INITIAL if action == NO_OP_META_ACTION else DISPATCH_Q_INITIAL
+
     def choose_action(
         self,
         state: StateKey,
@@ -315,6 +320,7 @@ class SarsaAgent:
         self._validate_probability("epsilon", effective_epsilon)
         valid_actions = self._valid_actions(action_mask)
 
+        # [Pseudocode: Choose A / A' using ε-greedy] Explore uniformly with probability ε
         if effective_epsilon > 0.0 and self.rng.random() < effective_epsilon:
             return int(self.rng.choice(valid_actions))
 
@@ -325,13 +331,9 @@ class SarsaAgent:
             if self.needs_fallback(state, action_mask):
                 return int(fallback_action)
 
-        initial_value = DISPATCH_Q_INITIAL if effective_epsilon > 0.0 else 0.0
+        # [Pseudocode: Choose A / A' using ε-greedy] Exploit argmax_a Q(S, a) from the same Q table
         action_values = {
-            action: values.get(
-                action,
-                NO_OP_Q_INITIAL if action == NO_OP_META_ACTION and effective_epsilon > 0.0
-                else initial_value,
-            )
+            action: values.get(action, self._initial_q_value(action))
             for action in valid_actions
         }
         best_value = max(action_values.values())
@@ -346,7 +348,10 @@ class SarsaAgent:
         values = self.q_table.get(state, {})
         if not values:
             return True
-        observed_values = [values.get(action, 0.0) for action in valid_actions]
+        observed_values = [
+            values.get(action, self._initial_q_value(action))
+            for action in valid_actions
+        ]
         return all(value == observed_values[0] for value in observed_values)
 
     def _shaped_reward(
@@ -469,21 +474,20 @@ class SarsaAgent:
             raise ValueError("reward must be finite")
 
         current_values = self.q_table.setdefault(state, {})
-        current_value = current_values.get(
-            action,
-            NO_OP_Q_INITIAL if action == NO_OP_META_ACTION else DISPATCH_Q_INITIAL,
-        )
+        current_value = current_values.get(action, self._initial_q_value(action))
         if terminal:
+            # [Pseudocode: Step 1 & Step 8] Q(terminal-state, ·) = 0 -> target = R + γ * 0 = R
             target = reward_value
         else:
             if next_action is None:
                 raise ValueError("next_action is required for a non-terminal update")
             next_value = self.q_table.get(next_state, {}).get(
-                next_action,
-                NO_OP_Q_INITIAL if next_action == NO_OP_META_ACTION else DISPATCH_Q_INITIAL,
+                next_action, self._initial_q_value(next_action)
             )
+            # [Pseudocode: Step 8] Target = R + γ Q(S', A')
             target = reward_value + self.gamma * next_value
 
+        # [Pseudocode: Step 8] Q(S, A) ← Q(S, A) + α [R + γ Q(S', A') - Q(S, A)]
         updated_value = current_value + self.alpha * (target - current_value)
         current_values[action] = updated_value
         return updated_value
@@ -584,6 +588,7 @@ class SarsaAgent:
         run_records: List[Dict[str, Any]] = []
         used_episode_seeds = set(self.episode_seeds)
 
+        # [Pseudocode: Step 2] Repeat (for each episode):
         for _ in range(episode_count):
             episode_number = self.episodes_completed + 1
             episode_seed = None
@@ -600,24 +605,11 @@ class SarsaAgent:
             if not isinstance(observation, Mapping):
                 raise TypeError("Environment.reset() must return an observation mapping")
             reset_reward = self._observation_reward(observation)
-            environment_calls = getattr(active_env, "calls", {})
-            reset_failed_calls = [
-                call
-                for call in (
-                    environment_calls.values()
-                    if isinstance(environment_calls, Mapping)
-                    else ()
-                )
-                if getattr(getattr(call, "status", None), "value", None)
-                == CallStatus.FAILED.value
-            ]
-            shaped_reset_reward = reset_reward + sum(
-                REWARD_CONFIG[call.severity]["fail_penalty"]
-                for call in reset_failed_calls
-            ) - FAILURE_PENALTY * len(reset_failed_calls)
+            # [Pseudocode: Step 3] Initialize S
             state = encode_sarsa_state(observation)
             action_mask = sarsa_action_mask(observation, active_env)
-            action = self.choose_action(state, action_mask)
+            # [Pseudocode: Step 4] Choose A from S using policy derived from Q (e.g., ε-greedy)
+            action: Optional[int] = self.choose_action(state, action_mask)
             step_reward_total = 0.0
             raw_step_reward_total = 0.0
             no_op_actions = 0
@@ -627,22 +619,16 @@ class SarsaAgent:
             safety_limited = False
             backlog_counts: Optional[Dict[str, int]] = None
 
+            # [Pseudocode: Step 5] Repeat (for each step of episode):
             while True:
-                environment_action, dispatch_pairs = resolve_meta_action(
+                if action is None:
+                    raise RuntimeError("non-terminal step has no selected action")
+                environment_action, _ = resolve_meta_action(
                     active_env,
                     observation,
                     action,
                 )
-                dispatch_forecasts = self._dispatch_forecasts(
-                    active_env,
-                    dispatch_pairs,
-                )
-                strategic_penalty = self._load_balance_perfect_miss_penalty(
-                    active_env,
-                    observation,
-                    action,
-                    dispatch_forecasts,
-                )
+                # [Pseudocode: Step 6] Take action A, observe R, S'
                 next_observation, reward, done, info = active_env.step(environment_action)
                 if not isinstance(next_observation, Mapping):
                     raise TypeError("Environment.step() must return an observation mapping")
@@ -662,23 +648,18 @@ class SarsaAgent:
                 if truncated:
                     backlog_counts = self._truncation_backlog(info)
 
-                reward_value, _ = self._shaped_reward(
-                    observation,
-                    action,
-                    raw_reward_value,
-                    info,
-                    dispatch_forecasts,
-                    strategic_penalty,
-                )
+                # Use the true environment reward R directly (no custom reward replacement)
+                reward_value = raw_reward_value
                 next_state = encode_sarsa_state(next_observation)
                 next_action: Optional[int] = None
                 if not terminated:
-                    # A time-limit truncation is a cutoff, not a failed terminal
-                    # state, so bootstrap using the policy's next valid action.
+                    # [Pseudocode: Step 7] Choose A' from S' using policy derived from Q (e.g., ε-greedy)
+                    # Note: Time-limit truncation is not a terminal state, so it bootstraps with A'.
                     next_action = self.choose_action(
                         next_state, sarsa_action_mask(next_observation, active_env)
                     )
 
+                # [Pseudocode: Step 8] Q(S, A) ← Q(S, A) + α [R + γ Q(S', A') - Q(S, A)]
                 self.learn(
                     state=state,
                     action=action,
@@ -691,20 +672,20 @@ class SarsaAgent:
                 raw_step_reward_total += raw_reward_value
                 no_op_actions += int(action == NO_OP_META_ACTION)
                 step_count += 1
-                observation = next_observation
 
+                # [Pseudocode: Step 9] S ← S'; A ← A';
+                observation = next_observation
+                state = next_state
+                action = next_action
+
+                # [Pseudocode: Step 10] until S is terminal (or time-limit truncation / safety_limit)
                 if done_value:
                     break
                 if safety_limit is not None and step_count >= safety_limit:
                     safety_limited = True
                     break
 
-                if next_action is None:
-                    raise RuntimeError("non-terminal transition has no selected next action")
-                state = next_state
-                action = next_action
-
-            total_return = shaped_reset_reward + step_reward_total
+            total_return = reset_reward + step_reward_total
             raw_total_return = reset_reward + raw_step_reward_total
             self.epsilon = max(
                 self.epsilon_min,
@@ -714,7 +695,7 @@ class SarsaAgent:
                 "episode": episode_number,
                 "seed": episode_seed,
                 "steps": step_count,
-                "reset_reward": shaped_reset_reward,
+                "reset_reward": reset_reward,
                 "environment_reset_reward": reset_reward,
                 "step_reward_total": step_reward_total,
                 "total_return": total_return,

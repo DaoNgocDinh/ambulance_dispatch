@@ -619,6 +619,60 @@ class TestSarsaAgent(unittest.TestCase):
         self.assertEqual(restored.episode_seeds, agent.episode_seeds)
         self.assertEqual(restored.environment_config, environment_config)
 
+    def test_train_uses_raw_environment_reward_without_custom_shaping(self):
+        initial = make_observation(action_mask=(True, True, False))
+        initial["call_slots"][0] = {
+            "call_id": 7,
+            "severity": 1,
+            "coord": (10.0, 10.0),
+            "wait_time": 0.0,
+            "failure_time": 60.0,
+            "deadline": 60.0,
+        }
+        terminal_observation = make_observation(minute=5)
+        info = {
+            "truncated": False,
+            "reward_breakdown": {
+                "wait_penalty": 2.0,
+                "failure_penalty": 30.0,
+                "distance_penalty": 0.5,
+                "completion_bonus": 70.0,
+                "total": 37.5,
+            },
+            "wait_minutes": 4.0,
+            "failed_call_count": 1,
+            "completed_calls": [{"severity": 1, "is_perfect": True}],
+        }
+
+        class DispatchFakeEnv(FakeEnv):
+            def reset(self, seed=None):
+                self.calls.append(("reset", seed))
+                self.step_index = 0
+                return copy.deepcopy(initial)
+
+            @staticmethod
+            def encode_action(pairs):
+                return 1 if pairs else 0
+
+        env = DispatchFakeEnv([(terminal_observation, 37.5, True, info)])
+        agent = SarsaAgent(alpha=1.0, gamma=0.9, epsilon=0.0, epsilon_min=0.0, seed=1)
+        history = agent.train(env, num_episodes=1, seed=1)
+
+        state = encode_sarsa_state(initial)
+        self.assertAlmostEqual(agent.q_table[state][0], 37.5)
+        self.assertAlmostEqual(history[0], 37.5)
+        self.assertAlmostEqual(agent.episode_records[0]["environment_return"], 37.5)
+
+    def test_choose_action_uses_same_initial_q_as_learn_when_epsilon_is_zero(self):
+        agent = SarsaAgent(alpha=0.1, gamma=0.9, epsilon=0.0, epsilon_min=0.0)
+        state = encode_sarsa_state(make_observation())
+        agent.q_table[state] = {0: 0.5}
+        mask = np.asarray([True, True, False, False, False, False], dtype=bool)
+
+        # Action 1 is unvisited, so Q(state, 1) == DISPATCH_Q_INITIAL (1.0) > 0.5
+        self.assertEqual(agent.choose_action(state, mask, epsilon=0.0), 1)
+        self.assertFalse(agent.needs_fallback(state, mask))
+
 
 if __name__ == "__main__":
     unittest.main()
