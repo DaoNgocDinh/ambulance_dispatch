@@ -66,12 +66,12 @@ class QLearningAgent:
         self.initial_q = initial_q  # Giá trị Q khởi tạo cho cặp (s, a) chưa từng gặp.
         self.replay_capacity = replay_capacity
         self.replay_batch_size = replay_batch_size
-
         self.rng = random.Random(seed)  # Bộ sinh số riêng giúp kết quả có thể lặp lại.
-        # Khóa là (state key, action key); giá trị là mức tốt mà agent đã học được.
+
+        # B1: Khởi tạo bảng Q rỗng. Cặp (S, A) chưa gặp dùng initial_q.
         self.q_table: Dict[Tuple[str, int], float] = {}
-        self.visit_counts: Dict[Tuple[str, int], int] = {}
-        self.replay_buffer: Deque[ReplayTransition] = deque(maxlen=replay_capacity)
+        self.visit_counts: Dict[Tuple[str, int], int] = {} #Ktao bảng đếm lượt thăm
+        self.replay_buffer: Deque[ReplayTransition] = deque(maxlen=replay_capacity) #Ktao bộ nhớ đệm
 
     @staticmethod
     def _resolve_key(action: int, action_keys: Optional[Mapping[int, int]]) -> int:
@@ -94,8 +94,8 @@ class QLearningAgent:
         if not valid_actions:
             raise ValueError("Phải cung cấp ít nhất một action hợp lệ.")
 
-        # Nhánh khám phá: chọn đều theo nhóm canonical key nếu có ánh xạ đối xứng.
-        if explore and self.rng.random() < self.epsilon:
+        # B5: Khám phá với xác suất epsilon, chọn theo nhóm khóa Q nếu có.
+        if explore and self.rng.random() < self.epsilon: #chọn ngẫu nhiên hợp lệ.
             if action_keys is None:
                 return self.rng.choice(list(valid_actions))
             grouped: Dict[int, List[int]] = {}
@@ -118,37 +118,6 @@ class QLearningAgent:
                 return dispatch_bests[0]
             return best_actions[0]
         return self.rng.choice(best_actions)
-
-    def _effective_alpha(self, state: str, key: int) -> float:
-        if not self.adaptive_alpha:
-            return self.alpha
-        visits = self.visit_counts.get((state, key), 1)
-        decayed = self.alpha / (1.0 + self.alpha_decay * max(0, visits - 1))
-        return max(self.alpha_min, decayed)
-
-    def _apply_bellman_update(
-        self,
-        state: str,
-        key: int,
-        reward: float,
-        next_state: str,
-        next_keys: Sequence[int],
-        done: bool,
-        steps: int,
-        learning_rate: float,
-    ) -> None:
-        old_value = self.q_table.get((state, key), self.initial_q)
-        if done or not next_keys:
-            future_value = 0.0
-        else:
-            future_value = max(
-                self.q_table.get((next_state, next_key), self.initial_q)
-                for next_key in next_keys
-            )
-
-        discount = self.gamma ** max(1, steps)
-        target = reward + discount * future_value
-        self.q_table[(state, key)] = old_value + learning_rate * (target - old_value)
 
     def update(
         self,
@@ -195,6 +164,43 @@ class QLearningAgent:
                 (state, key, float(reward), next_state, resolved_next_keys, bool(done), max(1, int(steps)))
             )
 
+    # Alpha hiệu dụng giảm theo số lần thăm cặp (S, A) khi bật adaptive_alpha.
+    def _effective_alpha(self, state: str, key: int) -> float:
+        if not self.adaptive_alpha:
+            return self.alpha
+        visits = self.visit_counts.get((state, key), 1)
+        decayed = self.alpha / (1.0 + self.alpha_decay * max(0, visits - 1))
+        return max(self.alpha_min, decayed)
+
+    def _apply_bellman_update(
+        self,
+        state: str,
+        key: int,
+        reward: float,
+        next_state: str,
+        next_keys: Sequence[int],
+        done: bool,
+        steps: int,
+        learning_rate: float,
+    ) -> None:
+        # B7: target - old_value là sai số TD. Alpha quyết định mức cập nhật Q.
+        old_value = self.q_table.get((state, key), self.initial_q)
+        # B9: Không cộng giá trị tương lai khi kết thúc hoặc không có ứng viên.
+        if done or not next_keys:
+            future_value = 0.0
+        else:
+            future_value = max(
+                self.q_table.get((next_state, next_key), self.initial_q)
+                for next_key in next_keys
+            )
+
+        # Semi-MDP: reward đã được chiết khấu theo từng phút. steps là thời lượng chuyển tiếp.
+        # Mục tiêu Bellman là reward + gamma^steps * max Q(S', a).
+        discount = self.gamma ** max(1, steps)
+        target = reward + discount * future_value
+        self.q_table[(state, key)] = old_value + learning_rate * (target - old_value)
+
+    # Học lại từ một nhóm trải nghiệm trong replay buffer.
     def replay_experiences(self, batch_size: Optional[int] = None) -> int:
         """Ôn tập ngẫu nhiên các trải nghiệm đã lưu để lan truyền phần thưởng trễ nhanh hơn."""
         if not self.replay_buffer:

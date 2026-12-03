@@ -40,6 +40,160 @@ class AmbulanceDispatchAdapter:
         self._sp_cache: Dict[int, Dict[int, float]] = {}
         self._eta_cache: Dict[Tuple[int, float, int, float], float] = {}
 
+    # B3, B8: Mã hóa quan sát thành trạng thái dùng để tra bảng Q.
+    def encode_state(self, env: AmbulanceDispatchEnv, obs: Optional[Mapping[str, Any]] = None) -> str:
+        """Mã hóa Observation thành state key gọn, bất biến theo hoán vị ID xe."""
+        observation = env.get_observation() if obs is None else obs
+        signature = self._environment_signature(env)
+        slots, idle_ambs, _, slot_etas = self._rank_idle_ambulances_by_slot(observation)
+        active_slots = [(idx, call) for idx, call in enumerate(slots) if call is not None]
+
+        if not active_slots or not idle_ambs:
+            return json.dumps((signature, "WAIT"), separators=(",", ":"))
+
+        current_minute = float(observation["current_minute"])
+        idle_bucket = min(len(idle_ambs), 3)  # 1, 2, 3+ xe rảnh
+        call_features = []
+        best_amb_ids = []
+
+        for slot_idx in range(len(slots)):
+            call_dict = slots[slot_idx]
+            if call_dict is None:
+                call_features.append(None)
+                continue
+
+            ranked = slot_etas[slot_idx]
+            best_eta, best_amb_id = ranked[0]
+            best_amb_ids.append(best_amb_id)
+
+            remaining_time = max(0.0, float(call_dict["deadline"]) - current_minute)
+            if best_eta <= 0.6 * remaining_time:
+                eta_feasibility = 0
+            elif best_eta <= remaining_time:
+                eta_feasibility = 1
+            else:
+                eta_feasibility = 2
+
+            call_features.append((int(call_dict["severity"]), eta_feasibility))
+
+        has_top1_conflict = int(len(set(best_amb_ids)) < len(best_amb_ids))
+        state = (
+            signature,
+            idle_bucket,
+            tuple(call_features),
+            has_top1_conflict,
+        )
+        return json.dumps(state, separators=(",", ":"))
+
+    @staticmethod
+    def valid_actions(env: AmbulanceDispatchEnv, obs: Optional[Mapping[str, Any]] = None) -> List[int]:
+        """Lấy toàn bộ action ID hợp lệ từ ``obs['action_mask']`` / ``env.get_action_mask()``."""
+        mask = env.get_action_mask() if obs is None else obs["action_mask"]
+        return [int(idx) for idx in np.flatnonzero(mask)]
+
+    def _decode_to_slot_pairs(
+        self,
+        env: AmbulanceDispatchEnv,
+        action_id: int,
+        call_id_to_slot: Mapping[int, int],
+    ) -> List[Tuple[int, int]]:
+        """Giải mã action_id qua API chuẩn `env.decode_action` thành cặp `(amb_id, slot_idx)`."""
+        decoded = env.decode_action(action_id)
+        return [
+            (int(amb_id), call_id_to_slot[int(call_id)])
+            for amb_id, call_id in decoded
+            if int(call_id) in call_id_to_slot
+        ]
+
+    # B5: Lọc hành động hợp lệ và ưu tiên xe có ETA thấp.
+    def candidate_actions(
+        self, env: AmbulanceDispatchEnv, obs: Optional[Mapping[str, Any]] = None
+    ) -> List[int]:
+        """Lọc tập action ứng viên từ action mask hợp lệ:
+        - Luôn tuân thủ tuyệt đối `action_mask`.
+        - Giữ lại `action_id = 0` (WAIT) bất cứ khi nào `action_mask` cho phép.
+        - Không ép số phân công tối thiểu hay buộc xe rảnh phải nhận ca khả thi.
+        - Chỉ lọc các cặp phân công dùng top-K xe có ETA nhanh nhất cho từng slot.
+        """
+        observation = env.get_observation() if obs is None else obs
+        all_valid = self.valid_actions(env, observation)
+        if len(all_valid) <= 1 or not self.is_decision_state_from_obs(observation):
+            return all_valid
+
+        slots, idle_ambs, slot_ranks, _ = self._rank_idle_ambulances_by_slot(observation)
+        call_id_to_slot = {
+            int(call_dict["call_id"]): idx
+            for idx, call_dict in enumerate(slots)
+            if call_dict is not None
+        }
+        decoded_slot_pairs = {
+            action_id: self._decode_to_slot_pairs(env, action_id, call_id_to_slot)
+            for action_id in all_valid
+        }
+
+        def filter_with_k(k: int) -> List[int]:
+            selected: List[int] = []
+            for action_id in all_valid:
+                if action_id == 0:
+                    selected.append(action_id)
+                    continue
+                slot_pairs = decoded_slot_pairs[action_id]
+                if all(
+                    slot_idx in slot_ranks
+                    and slot_ranks[slot_idx].get(amb_id, k) < k
+                    for amb_id, slot_idx in slot_pairs
+                ):
+                    selected.append(action_id)
+            return selected
+
+        candidates = filter_with_k(self.top_k_per_slot)
+        if not any(aid != 0 for aid in candidates) and self.top_k_per_slot < len(idle_ambs):
+            candidates = filter_with_k(min(len(idle_ambs), self.top_k_per_slot + 1))
+
+        return candidates if candidates else all_valid
+
+    def get_action_keys(
+        self,
+        env: AmbulanceDispatchEnv,
+        actions: Sequence[int],
+        obs: Optional[Mapping[str, Any]] = None,
+    ) -> Dict[int, int]:
+        """Ánh xạ mỗi ``action_id`` hợp lệ sang canonical key bất biến theo thứ hạng ETA."""
+        observation = env.get_observation() if obs is None else obs
+        slots, idle_ambs, slot_ranks, _ = self._rank_idle_ambulances_by_slot(observation)
+        if not idle_ambs or not any(slot is not None for slot in slots):
+            return {action_id: 0 for action_id in actions}
+
+        call_id_to_slot = {
+            int(call_dict["call_id"]): idx
+            for idx, call_dict in enumerate(slots)
+            if call_dict is not None
+        }
+        base = 5  # 0 = unassigned, 1..4 = ETA rank buckets
+        num_slots = len(slots)
+        key_map: Dict[int, int] = {}
+
+        for action_id in actions:
+            slot_choice = [0] * num_slots
+            for amb_id, slot_idx in self._decode_to_slot_pairs(env, action_id, call_id_to_slot):
+                rank = slot_ranks.get(slot_idx, {}).get(amb_id, 3)
+                slot_choice[slot_idx] = min(rank, 3) + 1
+
+            canonical_key = 0
+            for val in slot_choice:
+                canonical_key = canonical_key * base + val
+            key_map[action_id] = canonical_key
+
+        return key_map
+
+    # B6: Thực hiện hành động qua môi trường mô phỏng.
+    @staticmethod
+    def step(
+        env: AmbulanceDispatchEnv, action_id: int
+    ) -> Tuple[dict[str, Any], float, bool, dict[str, Any]]:
+        """Gửi action ID hợp lệ tới API môi trường."""
+        return env.step(action=action_id)
+
     @staticmethod
     def _bucket(value: float, limits: Tuple[float, ...]) -> int:
         """Đổi số liên tục thành chỉ số khoảng để state có số giá trị hữu hạn."""
@@ -236,154 +390,3 @@ class AmbulanceDispatchAdapter:
             }
 
         return slots, idle_ambs, slot_ranks, slot_etas
-
-    def encode_state(self, env: AmbulanceDispatchEnv, obs: Optional[Mapping[str, Any]] = None) -> str:
-        """Mã hóa Observation thành state key gọn, bất biến theo hoán vị ID xe."""
-        observation = env.get_observation() if obs is None else obs
-        signature = self._environment_signature(env)
-        slots, idle_ambs, _, slot_etas = self._rank_idle_ambulances_by_slot(observation)
-        active_slots = [(idx, call) for idx, call in enumerate(slots) if call is not None]
-
-        if not active_slots or not idle_ambs:
-            return json.dumps((signature, "WAIT"), separators=(",", ":"))
-
-        current_minute = float(observation["current_minute"])
-        idle_bucket = min(len(idle_ambs), 3)  # 1, 2, 3+ xe rảnh
-        call_features = []
-        best_amb_ids = []
-
-        for slot_idx in range(len(slots)):
-            call_dict = slots[slot_idx]
-            if call_dict is None:
-                call_features.append(None)
-                continue
-
-            ranked = slot_etas[slot_idx]
-            best_eta, best_amb_id = ranked[0]
-            best_amb_ids.append(best_amb_id)
-
-            remaining_time = max(0.0, float(call_dict["deadline"]) - current_minute)
-            if best_eta <= 0.6 * remaining_time:
-                eta_feasibility = 0
-            elif best_eta <= remaining_time:
-                eta_feasibility = 1
-            else:
-                eta_feasibility = 2
-
-            call_features.append((int(call_dict["severity"]), eta_feasibility))
-
-        has_top1_conflict = int(len(set(best_amb_ids)) < len(best_amb_ids))
-        state = (
-            signature,
-            idle_bucket,
-            tuple(call_features),
-            has_top1_conflict,
-        )
-        return json.dumps(state, separators=(",", ":"))
-
-    @staticmethod
-    def valid_actions(env: AmbulanceDispatchEnv, obs: Optional[Mapping[str, Any]] = None) -> List[int]:
-        """Lấy toàn bộ action ID hợp lệ từ ``obs['action_mask']`` / ``env.get_action_mask()``."""
-        mask = env.get_action_mask() if obs is None else obs["action_mask"]
-        return [int(idx) for idx in np.flatnonzero(mask)]
-
-    def _decode_to_slot_pairs(
-        self,
-        env: AmbulanceDispatchEnv,
-        action_id: int,
-        call_id_to_slot: Mapping[int, int],
-    ) -> List[Tuple[int, int]]:
-        """Giải mã action_id qua API chuẩn `env.decode_action` thành cặp `(amb_id, slot_idx)`."""
-        decoded = env.decode_action(action_id)
-        return [
-            (int(amb_id), call_id_to_slot[int(call_id)])
-            for amb_id, call_id in decoded
-            if int(call_id) in call_id_to_slot
-        ]
-
-    def candidate_actions(
-        self, env: AmbulanceDispatchEnv, obs: Optional[Mapping[str, Any]] = None
-    ) -> List[int]:
-        """Lọc tập action ứng viên từ action mask hợp lệ:
-        - Luôn tuân thủ tuyệt đối `action_mask`.
-        - Giữ lại `action_id = 0` (WAIT) bất cứ khi nào `action_mask` cho phép.
-        - Không ép số phân công tối thiểu hay buộc xe rảnh phải nhận ca khả thi.
-        - Chỉ lọc các cặp phân công dùng top-K xe có ETA nhanh nhất cho từng slot.
-        """
-        observation = env.get_observation() if obs is None else obs
-        all_valid = self.valid_actions(env, observation)
-        if len(all_valid) <= 1 or not self.is_decision_state_from_obs(observation):
-            return all_valid
-
-        slots, idle_ambs, slot_ranks, _ = self._rank_idle_ambulances_by_slot(observation)
-        call_id_to_slot = {
-            int(call_dict["call_id"]): idx
-            for idx, call_dict in enumerate(slots)
-            if call_dict is not None
-        }
-        decoded_slot_pairs = {
-            action_id: self._decode_to_slot_pairs(env, action_id, call_id_to_slot)
-            for action_id in all_valid
-        }
-
-        def filter_with_k(k: int) -> List[int]:
-            selected: List[int] = []
-            for action_id in all_valid:
-                if action_id == 0:
-                    selected.append(action_id)
-                    continue
-                slot_pairs = decoded_slot_pairs[action_id]
-                if all(
-                    slot_idx in slot_ranks
-                    and slot_ranks[slot_idx].get(amb_id, k) < k
-                    for amb_id, slot_idx in slot_pairs
-                ):
-                    selected.append(action_id)
-            return selected
-
-        candidates = filter_with_k(self.top_k_per_slot)
-        if not any(aid != 0 for aid in candidates) and self.top_k_per_slot < len(idle_ambs):
-            candidates = filter_with_k(min(len(idle_ambs), self.top_k_per_slot + 1))
-
-        return candidates if candidates else all_valid
-
-    def get_action_keys(
-        self,
-        env: AmbulanceDispatchEnv,
-        actions: Sequence[int],
-        obs: Optional[Mapping[str, Any]] = None,
-    ) -> Dict[int, int]:
-        """Ánh xạ mỗi ``action_id`` hợp lệ sang canonical key bất biến theo thứ hạng ETA."""
-        observation = env.get_observation() if obs is None else obs
-        slots, idle_ambs, slot_ranks, _ = self._rank_idle_ambulances_by_slot(observation)
-        if not idle_ambs or not any(slot is not None for slot in slots):
-            return {action_id: 0 for action_id in actions}
-
-        call_id_to_slot = {
-            int(call_dict["call_id"]): idx
-            for idx, call_dict in enumerate(slots)
-            if call_dict is not None
-        }
-        base = 5  # 0 = unassigned, 1..4 = ETA rank buckets
-        num_slots = len(slots)
-        key_map: Dict[int, int] = {}
-
-        for action_id in actions:
-            slot_choice = [0] * num_slots
-            for amb_id, slot_idx in self._decode_to_slot_pairs(env, action_id, call_id_to_slot):
-                rank = slot_ranks.get(slot_idx, {}).get(amb_id, 3)
-                slot_choice[slot_idx] = min(rank, 3) + 1
-
-            canonical_key = 0
-            for val in slot_choice:
-                canonical_key = canonical_key * base + val
-            key_map[action_id] = canonical_key
-
-        return key_map
-
-    @staticmethod
-    def step(
-        env: AmbulanceDispatchEnv, action_id: int
-    ) -> Tuple[dict[str, Any], float, bool, dict[str, Any]]:
-        """Gửi action ID hợp lệ tới API môi trường."""
-        return env.step(action=action_id)

@@ -33,73 +33,223 @@ from ambulance_q_learning_adapter import AmbulanceDispatchAdapter
 HIGH_SEVERITY_LEVEL = 3  # Định nghĩa thống nhất V-03: mức độ nghiêm trọng cao nhất (deadline = 30 phút).
 
 
-def _count_priority_violation(
-    adapter: AmbulanceDispatchAdapter,
-    obs: Mapping[str, Any],
-    dispatched_pairs: List[Tuple[int, int]],
-) -> int:
-    """Đếm vi phạm ưu tiên tại bước quyết định (cùng định nghĩa cho Q-learning và Auto-dispatch).
+def main() -> None:
+    """Đọc tùy chọn, huấn luyện, kiểm tra Correctness Gate, đánh giá và ghi kết quả."""
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--episodes", type=int, default=200, help="Số episode huấn luyện.")
+    parser.add_argument(
+        "--evaluation-episodes",
+        "--eval-seeds",
+        dest="evaluation_episodes",
+        type=int,
+        default=10,
+        help="Số seed đánh giá (Mục 5.3: 10).",
+    )
+    parser.add_argument("--max-time", type=int, default=DEFAULT_MAX_TIME)
+    parser.add_argument("--max-overtime", type=int, default=DEFAULT_MAX_OVERTIME)
+    parser.add_argument("--poisson", type=float, default=DEFAULT_POISSON_LAMBDA)
+    parser.add_argument("--seed", type=int, default=DEFAULT_SEED)
+    parser.add_argument("--alpha", type=float, default=0.12)
+    parser.add_argument("--alpha-min", type=float, default=0.015)
+    parser.add_argument("--alpha-decay", type=float, default=0.04)
+    parser.add_argument("--gamma", type=float, default=0.96)
+    parser.add_argument("--epsilon-start", type=float, default=0.8)
+    parser.add_argument("--epsilon-min", type=float, default=0.02)
+    parser.add_argument("--initial-q", type=float, default=0.0)
+    parser.add_argument("--top-k", type=int, default=2)
+    parser.add_argument("--val-interval", type=int, default=40)
+    parser.add_argument("--eval-seed-offset", type=int, default=200_000, help="Offset cho evaluation seeds (mặc định 200_000 -> seeds 200042..200051).")
+    parser.add_argument("--output-dir", type=Path, default=Path("results/q_learning_final_v2"))
+    args = parser.parse_args()
 
-    Vi phạm xảy ra khi có ít nhất 1 cuộc gọi khả thi mức cao hơn (ETA <= deadline - t)
-    bị bỏ lại chưa phân công trong khi một xe được giao cho cuộc gọi mức thấp hơn
-    vẫn có thể tới kịp cuộc gọi mức cao hơn đó.
-    """
-    if not dispatched_pairs:
-        return 0
+    if args.episodes < 1 or args.evaluation_episodes < 1:
+        parser.error("episodes và evaluation-episodes phải lớn hơn 0.")
+    if args.max_time < 1 or args.max_overtime < 0:
+        parser.error("max-time phải lớn hơn 0 và max-overtime không được âm.")
+    if not math.isfinite(args.poisson) or args.poisson < 0:
+        parser.error("poisson phải là số hữu hạn và không âm.")
 
-    pending_calls = [c for c in obs["call_slots"] if c is not None]
-    if len(pending_calls) < 2:
-        return 0
-
-    current_minute = float(obs["current_minute"])
-    assigned_call_ids = {int(cid) for _, cid in dispatched_pairs}
-    call_by_id = {int(c["call_id"]): c for c in pending_calls}
-    idle_ambs = adapter.get_idle_ambulances_from_obs(obs)
-    if not idle_ambs:
-        return 0
-
-    # Các cuộc gọi khả thi bị bỏ lại chưa được giao xe ở bước này.
-    unassigned_feasible = []
-    for call_dict in pending_calls:
-        cid = int(call_dict["call_id"])
-        if cid in assigned_call_ids:
-            continue
-        rem = max(0.0, float(call_dict["deadline"]) - current_minute)
-        best_eta = min(
-            adapter.compute_eta_from_obs(
-                obs,
-                int(amb["current_edge_id"]),
-                float(amb["distance_from_start"]),
-                int(call_dict["edge_id"]),
-                float(call_dict["dist"]),
-            )
-            for amb in idle_ambs
+    def make_env(seed: int) -> AmbulanceDispatchEnv:
+        return AmbulanceDispatchEnv(
+            num_ambulances=DEFAULT_NUM_AMBULANCES,
+            max_time=args.max_time,
+            max_overtime=args.max_overtime,
+            poisson_lambda=args.poisson,
+            seed=seed,
         )
-        if best_eta <= rem:
-            unassigned_feasible.append(call_dict)
 
-    if not unassigned_feasible:
-        return 0
+    decay_steps = max(1, int(0.8 * args.episodes))
+    epsilon_decay = (args.epsilon_min / max(args.epsilon_min, args.epsilon_start)) ** (1.0 / decay_steps)
 
-    ambs_by_id = {int(a["id"]): a for a in idle_ambs}
-    for amb_id, cid in dispatched_pairs:
-        low_call = call_by_id.get(int(cid))
-        amb = ambs_by_id.get(int(amb_id))
-        if low_call is None or amb is None:
-            continue
-        for high_call in unassigned_feasible:
-            if int(high_call["severity"]) > int(low_call["severity"]):
-                rem_high = max(0.0, float(high_call["deadline"]) - current_minute)
-                eta_to_high = adapter.compute_eta_from_obs(
-                    obs,
-                    int(amb["current_edge_id"]),
-                    float(amb["distance_from_start"]),
-                    int(high_call["edge_id"]),
-                    float(high_call["dist"]),
-                )
-                if eta_to_high <= rem_high:
-                    return 1
-    return 0
+    # B1: Tạo agent và bảng Q ban đầu.
+    agent = QLearningAgent(
+        alpha=args.alpha,
+        gamma=args.gamma,
+        epsilon=args.epsilon_start,
+        epsilon_min=args.epsilon_min,
+        epsilon_decay=epsilon_decay,
+        seed=args.seed,
+        adaptive_alpha=True,
+        alpha_min=args.alpha_min,
+        alpha_decay=args.alpha_decay,
+        initial_q=args.initial_q,
+        replay_capacity=15000,
+        replay_batch_size=128,
+    )
+    adapter = AmbulanceDispatchAdapter(top_k_per_slot=args.top_k)
+
+    # Tập validation độc lập (seed + 50_000) tách biệt khỏi train (seed + 0..) và test (seed + 100_000..).
+    val_seeds = [args.seed + 50_000 + i for i in range(10)]
+    best_val_score: Optional[Tuple[float, float]] = None
+    best_q_table: Optional[Dict[Tuple[str, int], float]] = None
+    best_episode = 0
+
+    training_rows: List[Dict[str, object]] = []
+    training_started_at = time.perf_counter()
+
+    # B2: Lặp qua từng episode huấn luyện.
+    for episode in range(args.episodes):
+        seed = args.seed + episode
+        result = run_episode(
+            make_env(seed), adapter, agent, training=True, seed=seed #tạo mtrg make_env
+        )
+        result["episode"] = episode + 1
+        result["epsilon"] = agent.epsilon
+        result["q_table_size"] = len(agent.q_table)
+        training_rows.append(result)
+
+        val_note = ""
+        if args.val_interval > 0 and ((episode + 1) % args.val_interval == 0 or episode + 1 == args.episodes):
+            val_succ, val_rew = evaluate_policy(make_env, adapter, agent, val_seeds)
+            score = (round(val_succ, 4), val_rew)
+            if best_val_score is None or score > best_val_score:
+                best_val_score = score
+                best_q_table = dict(agent.q_table)
+                best_episode = episode + 1
+            val_note = f" | Val: {100 * val_succ:.1f}% ({val_rew:.1f})"
+
+        print_episode_progress(
+            phase="Huấn luyện",
+            episode=episode + 1,
+            total_episodes=args.episodes,
+            started_at=training_started_at,
+            result=result,
+            details=(
+                f"eps={agent.epsilon:.3f} | Q={len(agent.q_table)} cặp{val_note}"
+            ),
+        )
+        agent.decay_exploration() # hàm giảm dần epsilon cuối tập
+
+    if best_q_table is not None:
+        agent.q_table = best_q_table
+        print(
+            f"[Checkpoint] Đã chọn Q-table tốt nhất từ episode {best_episode} "
+            f"(Val score={100 * best_val_score[0]:.2f}%, {best_val_score[1]:.2f}).",
+            flush=True,
+        )
+
+    args.output_dir.mkdir(parents=True, exist_ok=True)
+    write_csv(args.output_dir / "training_metrics.csv", training_rows)
+    agent.save(args.output_dir / "q_table.json")
+
+    q_table_before_eval = dict(agent.q_table)
+    visits_before_eval = dict(agent.visit_counts)
+
+    evaluation_rows: List[Dict[str, object]] = []
+    sample_log = ""
+    evaluation_started_at = time.perf_counter()
+    for index in range(args.evaluation_episodes):
+        seed = args.seed + args.eval_seed_offset + index
+        q_result = run_episode(
+            make_env(seed),
+            adapter,
+            agent,
+            training=False,
+            seed=seed,
+            capture_log=index == 0,
+        )
+        if index == 0:
+            sample_log = str(q_result["log"])
+        q_result.update({"episode": index + 1, "strategy": "Q-learning"})
+        evaluation_rows.append(q_result)
+
+        baseline = run_episode(
+            make_env(seed),
+            adapter,
+            agent=None,
+            training=False,
+            seed=seed,
+        )
+        baseline.update({"episode": index + 1, "strategy": "Auto-dispatch"})
+        evaluation_rows.append(baseline)
+        base_succ = baseline["success_rate"]
+        base_succ_str = f"{100 * float(base_succ):.1f}%" if base_succ is not None else "N/A"
+        print_episode_progress(
+            phase="Đánh giá",
+            episode=index + 1,
+            total_episodes=args.evaluation_episodes,
+            started_at=evaluation_started_at,
+            result=q_result,
+            details=(
+                f"Auto-dispatch={base_succ_str} "
+                f"({float(baseline['total_reward']):.1f})"
+            ),
+        )
+
+    gate_checks = verify_correctness_gate(
+        make_env=make_env,
+        adapter=adapter,
+        agent=agent,
+        evaluation_rows=evaluation_rows,
+        q_table_before_eval=q_table_before_eval,
+        visits_before_eval=visits_before_eval,
+        repro_seed=args.seed + args.eval_seed_offset,
+    )
+
+    write_csv(args.output_dir / "evaluation_per_seed.csv", evaluation_rows)
+    write_csv(args.output_dir / "evaluation_metrics.csv", evaluation_rows)
+    write_summary_csv(args.output_dir / "evaluation_summary.csv", evaluation_rows)
+    (args.output_dir / "q_learning_episode.log").write_text(sample_log + "\n", encoding="utf-8")
+    plot_results(training_rows, evaluation_rows, args.output_dir / "q_learning_results.png")
+    plot_evaluation_comparison(evaluation_rows, args.output_dir / "evaluation_comparison.png")
+
+    elapsed_training = evaluation_started_at - training_started_at
+    elapsed_eval = time.perf_counter() - evaluation_started_at
+
+    write_training_report(
+        path=args.output_dir / "training_report.txt",
+        args=args,
+        elapsed_training=elapsed_training,
+        elapsed_eval=elapsed_eval,
+        gate_checks=gate_checks,
+        evaluation_rows=evaluation_rows,
+        agent=agent,
+        best_episode=best_episode,
+        best_val_score=best_val_score,
+    )
+
+    total_visits = sum(agent.visit_counts.values())
+    avg_visits = total_visits / max(1, len(agent.visit_counts))
+
+    print("\n" + "=" * 95)
+    print("CORRECTNESS GATE (RL Standard v1.0 - Mục 7)")
+    print("-" * 95)
+    for check_name, (status, detail) in gate_checks.items():
+        print(f"  {check_name:<38}: {status:<10} | {detail}")
+
+    print("\n" + "=" * 95)
+    print(f"TỔNG KẾT ĐÁNH GIÁ (High-Severity = Mức {HIGH_SEVERITY_LEVEL}, bao gồm penalty t=0)")
+    print("-" * 95)
+    for strategy in ("Q-learning", "Auto-dispatch"):
+        rows = [row for row in evaluation_rows if row["strategy"] == strategy]
+        print_final_summary(strategy, rows)
+    print("-" * 95)
+    print(
+        f"Checkpoint: episode {best_episode} | Q-table: {len(agent.q_table):,} cặp "
+        f"(lượt thăm qua {args.episodes} ep train: {total_visits:,}, TB {avg_visits:.1f} lượt/cặp)"
+    )
+    print(f"Thư mục kết quả: {args.output_dir.resolve()}")
+    print("=" * 95)
 
 
 def run_episode(
@@ -111,6 +261,7 @@ def run_episode(
     capture_log: bool = False,
 ) -> Dict[str, object]:
     """Chạy một lượt mô phỏng từ đầu đến khi môi trường kết thúc hoặc truncated."""
+    # B3: Reset môi trường cho episode mới.
     obs = env.reset(seed=seed)
     t0_reset_reward = float(obs.get("last_step_reward", 0.0))
     total_reward = t0_reset_reward
@@ -135,11 +286,12 @@ def run_episode(
     action_trace: List[int] = []
 
     seen_states = {state for (state, _) in agent.q_table} if agent is not None else set()
+    #Khai báo các biến theo dõi transition cho mô hình Semi-MDP
     pending_transition: Optional[Tuple[str, int, int]] = None
     macro_reward = 0.0
     macro_steps = 0
     last_info: Dict[str, Any] = {}
-
+    # B4, B9: Lặp từng phút cho đến khi môi trường trả done.
     while not done:
         total_steps += 1
         pre_obs = obs
@@ -166,13 +318,17 @@ def run_episode(
             action_text = "Heuristic auto_dispatch"
         else:
             if is_decision:
+                # B3, B8: Mã hóa S đầu tiên hoặc dùng S' của chuyển tiếp trước làm S mới.
                 state = adapter.encode_state(env, obs=pre_obs)
+
+                # B5: Lọc tập hành động hợp lệ và ánh xạ khóa Q.
                 candidates = adapter.candidate_actions(env, obs=pre_obs)
                 action_keys = adapter.get_action_keys(env, candidates, obs=pre_obs)
 
                 if state in seen_states:
                     state_hits += 1
 
+                # B7: Dùng S' để cập nhật Q cho hành động trước khi chọn hành động mới.
                 if training and pending_transition is not None:
                     prev_state, prev_action, prev_key = pending_transition
                     agent.update(
@@ -187,7 +343,7 @@ def run_episode(
                         next_action_keys=action_keys,
                     )
                     seen_states.add(prev_state)
-
+                # B5: Chọn epsilon-greedy khi học, greedy khi đánh giá.
                 action_id = agent.choose_action(
                     state, candidates, explore=training, action_keys=action_keys
                 )
@@ -227,6 +383,7 @@ def run_episode(
                                 sev = int(c_dict["severity"])
                                 dispatch_credit += REWARD_CONFIG[sev]["complete_reward"]
 
+                # B6: Thực hiện A và nhận reward, quan sát mới và cờ done.
                 obs, reward, done, info = adapter.step(env, action_id)
                 pending_transition = (state, action_id, chosen_key)
                 
@@ -234,6 +391,7 @@ def run_episode(
                 bd = info.get("reward_breakdown", {})
                 step_comp = float(bd.get("completion_bonus", 0.0))
                 shaped_r = reward - step_comp + dispatch_credit if training else reward
+                # Semi-MDP: Bắt đầu tích lũy reward ở phút đầu của chuyển tiếp.
                 macro_reward = shaped_r
                 macro_steps = 1
             else:
@@ -247,9 +405,11 @@ def run_episode(
                     bd = info.get("reward_breakdown", {})
                     step_comp = float(bd.get("completion_bonus", 0.0))
                     shaped_r = reward - step_comp if training else reward
+                    # B6: Chiết khấu reward từng phút WAIT trong cùng chuyển tiếp.
                     macro_reward += (agent.gamma ** macro_steps) * shaped_r
                     macro_steps += 1
 
+            # B7, B9: Chốt cập nhật với giá trị tương lai bằng 0.
             if done and training and pending_transition is not None:
                 prev_state, prev_action, prev_key = pending_transition
                 agent.update(
@@ -389,6 +549,74 @@ def run_episode(
         "log": "\n\n".join(log_lines),
     }
 
+
+def _count_priority_violation(
+    adapter: AmbulanceDispatchAdapter,
+    obs: Mapping[str, Any],
+    dispatched_pairs: List[Tuple[int, int]],
+) -> int:
+    """Đếm vi phạm ưu tiên tại bước quyết định (cùng định nghĩa cho Q-learning và Auto-dispatch).
+
+    Vi phạm xảy ra khi có ít nhất 1 cuộc gọi khả thi mức cao hơn (ETA <= deadline - t)
+    bị bỏ lại chưa phân công trong khi một xe được giao cho cuộc gọi mức thấp hơn
+    vẫn có thể tới kịp cuộc gọi mức cao hơn đó.
+    """
+    if not dispatched_pairs:
+        return 0
+
+    pending_calls = [c for c in obs["call_slots"] if c is not None]
+    if len(pending_calls) < 2:
+        return 0
+
+    current_minute = float(obs["current_minute"])
+    assigned_call_ids = {int(cid) for _, cid in dispatched_pairs}
+    call_by_id = {int(c["call_id"]): c for c in pending_calls}
+    idle_ambs = adapter.get_idle_ambulances_from_obs(obs)
+    if not idle_ambs:
+        return 0
+
+    # Các cuộc gọi khả thi bị bỏ lại chưa được giao xe ở bước này.
+    unassigned_feasible = []
+    for call_dict in pending_calls:
+        cid = int(call_dict["call_id"])
+        if cid in assigned_call_ids:
+            continue
+        rem = max(0.0, float(call_dict["deadline"]) - current_minute)
+        best_eta = min(
+            adapter.compute_eta_from_obs(
+                obs,
+                int(amb["current_edge_id"]),
+                float(amb["distance_from_start"]),
+                int(call_dict["edge_id"]),
+                float(call_dict["dist"]),
+            )
+            for amb in idle_ambs
+        )
+        if best_eta <= rem:
+            unassigned_feasible.append(call_dict)
+
+    if not unassigned_feasible:
+        return 0
+
+    ambs_by_id = {int(a["id"]): a for a in idle_ambs}
+    for amb_id, cid in dispatched_pairs:
+        low_call = call_by_id.get(int(cid))
+        amb = ambs_by_id.get(int(amb_id))
+        if low_call is None or amb is None:
+            continue
+        for high_call in unassigned_feasible:
+            if int(high_call["severity"]) > int(low_call["severity"]):
+                rem_high = max(0.0, float(high_call["deadline"]) - current_minute)
+                eta_to_high = adapter.compute_eta_from_obs(
+                    obs,
+                    int(amb["current_edge_id"]),
+                    float(amb["distance_from_start"]),
+                    int(high_call["edge_id"]),
+                    float(high_call["dist"]),
+                )
+                if eta_to_high <= rem_high:
+                    return 1
+    return 0
 
 def evaluate_policy(
     make_env: Callable[[int], AmbulanceDispatchEnv],
@@ -959,222 +1187,6 @@ def write_training_report(
     lines.append("       hiện tượng kẹt trong vòng lặp chờ vô tận trên các trạng thái mới.")
     lines.append("=" * 80)
     path.write_text("\n".join(lines) + "\n", encoding="utf-8")
-
-
-def main() -> None:
-    """Đọc tùy chọn, huấn luyện, kiểm tra Correctness Gate, đánh giá và ghi kết quả."""
-    parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--episodes", type=int, default=200, help="Số episode huấn luyện.")
-    parser.add_argument(
-        "--evaluation-episodes",
-        "--eval-seeds",
-        dest="evaluation_episodes",
-        type=int,
-        default=10,
-        help="Số seed đánh giá (Mục 5.3: 10).",
-    )
-    parser.add_argument("--max-time", type=int, default=DEFAULT_MAX_TIME)
-    parser.add_argument("--max-overtime", type=int, default=DEFAULT_MAX_OVERTIME)
-    parser.add_argument("--poisson", type=float, default=DEFAULT_POISSON_LAMBDA)
-    parser.add_argument("--seed", type=int, default=DEFAULT_SEED)
-    parser.add_argument("--alpha", type=float, default=0.12)
-    parser.add_argument("--alpha-min", type=float, default=0.015)
-    parser.add_argument("--alpha-decay", type=float, default=0.04)
-    parser.add_argument("--gamma", type=float, default=0.96)
-    parser.add_argument("--epsilon-start", type=float, default=0.8)
-    parser.add_argument("--epsilon-min", type=float, default=0.02)
-    parser.add_argument("--initial-q", type=float, default=0.0)
-    parser.add_argument("--top-k", type=int, default=2)
-    parser.add_argument("--val-interval", type=int, default=40)
-    parser.add_argument("--eval-seed-offset", type=int, default=200_000, help="Offset cho evaluation seeds (mặc định 200_000 -> seeds 200042..200051).")
-    parser.add_argument("--output-dir", type=Path, default=Path("results/q_learning_final_v2"))
-    args = parser.parse_args()
-
-    if args.episodes < 1 or args.evaluation_episodes < 1:
-        parser.error("episodes và evaluation-episodes phải lớn hơn 0.")
-    if args.max_time < 1 or args.max_overtime < 0:
-        parser.error("max-time phải lớn hơn 0 và max-overtime không được âm.")
-    if not math.isfinite(args.poisson) or args.poisson < 0:
-        parser.error("poisson phải là số hữu hạn và không âm.")
-
-    def make_env(seed: int) -> AmbulanceDispatchEnv:
-        return AmbulanceDispatchEnv(
-            num_ambulances=DEFAULT_NUM_AMBULANCES,
-            max_time=args.max_time,
-            max_overtime=args.max_overtime,
-            poisson_lambda=args.poisson,
-            seed=seed,
-        )
-
-    decay_steps = max(1, int(0.8 * args.episodes))
-    epsilon_decay = (args.epsilon_min / max(args.epsilon_min, args.epsilon_start)) ** (1.0 / decay_steps)
-
-    agent = QLearningAgent(
-        alpha=args.alpha,
-        gamma=args.gamma,
-        epsilon=args.epsilon_start,
-        epsilon_min=args.epsilon_min,
-        epsilon_decay=epsilon_decay,
-        seed=args.seed,
-        adaptive_alpha=True,
-        alpha_min=args.alpha_min,
-        alpha_decay=args.alpha_decay,
-        initial_q=args.initial_q,
-        replay_capacity=15000,
-        replay_batch_size=128,
-    )
-    adapter = AmbulanceDispatchAdapter(top_k_per_slot=args.top_k)
-
-    # Tập validation độc lập (seed + 50_000) tách biệt khỏi train (seed + 0..) và test (seed + 100_000..).
-    val_seeds = [args.seed + 50_000 + i for i in range(10)]
-    best_val_score: Optional[Tuple[float, float]] = None
-    best_q_table: Optional[Dict[Tuple[str, int], float]] = None
-    best_episode = 0
-
-    training_rows: List[Dict[str, object]] = []
-    training_started_at = time.perf_counter()
-    for episode in range(args.episodes):
-        seed = args.seed + episode
-        result = run_episode(
-            make_env(seed), adapter, agent, training=True, seed=seed
-        )
-        result["episode"] = episode + 1
-        result["epsilon"] = agent.epsilon
-        result["q_table_size"] = len(agent.q_table)
-        training_rows.append(result)
-
-        val_note = ""
-        if args.val_interval > 0 and ((episode + 1) % args.val_interval == 0 or episode + 1 == args.episodes):
-            val_succ, val_rew = evaluate_policy(make_env, adapter, agent, val_seeds)
-            score = (round(val_succ, 4), val_rew)
-            if best_val_score is None or score > best_val_score:
-                best_val_score = score
-                best_q_table = dict(agent.q_table)
-                best_episode = episode + 1
-            val_note = f" | Val: {100 * val_succ:.1f}% ({val_rew:.1f})"
-
-        print_episode_progress(
-            phase="Huấn luyện",
-            episode=episode + 1,
-            total_episodes=args.episodes,
-            started_at=training_started_at,
-            result=result,
-            details=(
-                f"eps={agent.epsilon:.3f} | Q={len(agent.q_table)} cặp{val_note}"
-            ),
-        )
-        agent.decay_exploration()
-
-    if best_q_table is not None:
-        agent.q_table = best_q_table
-        print(
-            f"[Checkpoint] Đã chọn Q-table tốt nhất từ episode {best_episode} "
-            f"(Val score={100 * best_val_score[0]:.2f}%, {best_val_score[1]:.2f}).",
-            flush=True,
-        )
-
-    args.output_dir.mkdir(parents=True, exist_ok=True)
-    write_csv(args.output_dir / "training_metrics.csv", training_rows)
-    agent.save(args.output_dir / "q_table.json")
-
-    q_table_before_eval = dict(agent.q_table)
-    visits_before_eval = dict(agent.visit_counts)
-
-    evaluation_rows: List[Dict[str, object]] = []
-    sample_log = ""
-    evaluation_started_at = time.perf_counter()
-    for index in range(args.evaluation_episodes):
-        seed = args.seed + args.eval_seed_offset + index
-        q_result = run_episode(
-            make_env(seed),
-            adapter,
-            agent,
-            training=False,
-            seed=seed,
-            capture_log=index == 0,
-        )
-        if index == 0:
-            sample_log = str(q_result["log"])
-        q_result.update({"episode": index + 1, "strategy": "Q-learning"})
-        evaluation_rows.append(q_result)
-
-        baseline = run_episode(
-            make_env(seed),
-            adapter,
-            agent=None,
-            training=False,
-            seed=seed,
-        )
-        baseline.update({"episode": index + 1, "strategy": "Auto-dispatch"})
-        evaluation_rows.append(baseline)
-        base_succ = baseline["success_rate"]
-        base_succ_str = f"{100 * float(base_succ):.1f}%" if base_succ is not None else "N/A"
-        print_episode_progress(
-            phase="Đánh giá",
-            episode=index + 1,
-            total_episodes=args.evaluation_episodes,
-            started_at=evaluation_started_at,
-            result=q_result,
-            details=(
-                f"Auto-dispatch={base_succ_str} "
-                f"({float(baseline['total_reward']):.1f})"
-            ),
-        )
-
-    gate_checks = verify_correctness_gate(
-        make_env=make_env,
-        adapter=adapter,
-        agent=agent,
-        evaluation_rows=evaluation_rows,
-        q_table_before_eval=q_table_before_eval,
-        visits_before_eval=visits_before_eval,
-        repro_seed=args.seed + args.eval_seed_offset,
-    )
-
-    write_csv(args.output_dir / "evaluation_per_seed.csv", evaluation_rows)
-    write_csv(args.output_dir / "evaluation_metrics.csv", evaluation_rows)
-    write_summary_csv(args.output_dir / "evaluation_summary.csv", evaluation_rows)
-    (args.output_dir / "q_learning_episode.log").write_text(sample_log + "\n", encoding="utf-8")
-    plot_results(training_rows, evaluation_rows, args.output_dir / "q_learning_results.png")
-    plot_evaluation_comparison(evaluation_rows, args.output_dir / "evaluation_comparison.png")
-
-    elapsed_training = evaluation_started_at - training_started_at
-    elapsed_eval = time.perf_counter() - evaluation_started_at
-
-    write_training_report(
-        path=args.output_dir / "training_report.txt",
-        args=args,
-        elapsed_training=elapsed_training,
-        elapsed_eval=elapsed_eval,
-        gate_checks=gate_checks,
-        evaluation_rows=evaluation_rows,
-        agent=agent,
-        best_episode=best_episode,
-        best_val_score=best_val_score,
-    )
-
-    total_visits = sum(agent.visit_counts.values())
-    avg_visits = total_visits / max(1, len(agent.visit_counts))
-
-    print("\n" + "=" * 95)
-    print("CORRECTNESS GATE (RL Standard v1.0 - Mục 7)")
-    print("-" * 95)
-    for check_name, (status, detail) in gate_checks.items():
-        print(f"  {check_name:<38}: {status:<10} | {detail}")
-
-    print("\n" + "=" * 95)
-    print(f"TỔNG KẾT ĐÁNH GIÁ (High-Severity = Mức {HIGH_SEVERITY_LEVEL}, bao gồm penalty t=0)")
-    print("-" * 95)
-    for strategy in ("Q-learning", "Auto-dispatch"):
-        rows = [row for row in evaluation_rows if row["strategy"] == strategy]
-        print_final_summary(strategy, rows)
-    print("-" * 95)
-    print(
-        f"Checkpoint: episode {best_episode} | Q-table: {len(agent.q_table):,} cặp "
-        f"(lượt thăm qua {args.episodes} ep train: {total_visits:,}, TB {avg_visits:.1f} lượt/cặp)"
-    )
-    print(f"Thư mục kết quả: {args.output_dir.resolve()}")
-    print("=" * 95)
 
 
 if __name__ == "__main__":
