@@ -24,6 +24,9 @@ Ambulance Utilization (dinh nghia cua evaluator nay, ap dung nhu nhau
 cho moi policy): tong so phut-xe khong o trang thai IDLE / (so xe x
 tong so phut episode).
 
+Cach chay:
+    python evaluate_mc.py --policy mc --model mc_model.pkl
+    python evaluate_mc.py --policy heuristic
 """
 
 from __future__ import annotations
