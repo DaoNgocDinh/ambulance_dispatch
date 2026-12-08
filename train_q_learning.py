@@ -400,7 +400,7 @@ def run_episode(
                     mask_violations += 1
                 total_noop += 1
                 action_text = "action_id=0 (WAIT - không có quyết định)"
-                obs, reward, done, info = adapter.step(env, 0)
+                obs, reward, done, info = adapter.step(env, 0) # B6 thực hiện hành động A
                 if pending_transition is not None:
                     bd = info.get("reward_breakdown", {})
                     step_comp = float(bd.get("completion_bonus", 0.0))

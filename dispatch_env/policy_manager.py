@@ -81,13 +81,14 @@ class PolicyManager:
         self._init_models()
 
     def _init_models(self) -> None:
+
         """Khởi tạo và tải trước các mô hình đã huấn luyện nếu có."""
         # 1. Q-Learning
         try:
             from ambulance_q_learning_adapter import AmbulanceDispatchAdapter
             from q_learning import QLearningAgent
 
-            ql_path = self.models_dir / "results" / "q_learning_final_v2" / "q_table.json"
+            ql_path = self.models_dir / "results" / "q_learning_final_v2" / "q_table.json" #nạp Q-table khi khởi tạo model
             self._q_adapter = AmbulanceDispatchAdapter()
             if ql_path.exists():
                 self._q_agent = QLearningAgent.load_from_file(ql_path)
