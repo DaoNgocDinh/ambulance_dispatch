@@ -136,7 +136,6 @@ class TestQLearningAgent(unittest.TestCase):
         make_env = lambda sd: AmbulanceDispatchEnv(seed=sd)
         run_episode(make_env(123), self.adapter, self.agent, training=True, seed=123)
         q_snap = dict(self.agent.q_table)
-        v_snap = dict(self.agent.visit_counts)
         ev_row = run_episode(make_env(124), self.adapter, self.agent, training=False, seed=124)
         ev_row["strategy"] = "Q-learning"
         checks = verify_correctness_gate(
@@ -145,7 +144,6 @@ class TestQLearningAgent(unittest.TestCase):
             agent=self.agent,
             evaluation_rows=[ev_row],
             q_table_before_eval=q_snap,
-            visits_before_eval=v_snap,
             repro_seed=124,
         )
         self.assertEqual(checks["G3_learning_update_correctness"][0], "PASS")
@@ -158,7 +156,6 @@ class TestQLearningAgent(unittest.TestCase):
             agent=self.agent,
             evaluation_rows=[ev_row],
             q_table_before_eval=q_snap,
-            visits_before_eval=v_snap,
             repro_seed=124,
         )
         self.assertEqual(tampered_checks["G6_env_static_and_config"][0], "FAIL")

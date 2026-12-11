@@ -8,12 +8,8 @@ from __future__ import annotations
 
 import json
 import random
-from collections import deque
 from pathlib import Path
-from typing import Deque, Dict, List, Mapping, Optional, Sequence, Tuple, Union
-
-
-ReplayTransition = Tuple[str, int, float, str, Tuple[int, ...], bool, int]
+from typing import Dict, List, Mapping, Optional, Sequence, Tuple, Union
 
 
 class QLearningAgent:
@@ -32,12 +28,7 @@ class QLearningAgent:
         epsilon_decay: float = 0.995,
         seed: Optional[int] = None,
         *,
-        adaptive_alpha: bool = False,
-        alpha_min: float = 0.02,
-        alpha_decay: float = 0.05,
         initial_q: float = 0.0,
-        replay_capacity: int = 0,
-        replay_batch_size: int = 0,
     ) -> None:
         # Kiểm tra tham số trước khi tạo agent để tránh chạy với cấu hình sai.
         if not 0 < alpha <= 1:
@@ -48,36 +39,16 @@ class QLearningAgent:
             raise ValueError("epsilon và epsilon_min phải nằm trong [0, 1].")
         if not 0 < epsilon_decay <= 1:
             raise ValueError("epsilon_decay phải nằm trong (0, 1].")
-        if not 0 < alpha_min <= alpha:
-            raise ValueError("alpha_min phải nằm trong (0, alpha].")
-        if alpha_decay < 0:
-            raise ValueError("alpha_decay phải không âm.")
-        if replay_capacity < 0 or replay_batch_size < 0:
-            raise ValueError("replay_capacity và replay_batch_size phải không âm.")
-
-        self.alpha = alpha  # Tốc độ học ban đầu.
-        self.alpha_min = alpha_min  # Ngưỡng tốc độ học thấp nhất khi giảm theo số lần thăm.
-        self.alpha_decay = alpha_decay  # Tốc độ giảm alpha theo số lần thăm (s, a).
-        self.adaptive_alpha = adaptive_alpha  # Bật giảm alpha theo visit count (Robbins-Monro).
+        self.alpha = alpha  # Tốc độ học cố định.
         self.gamma = gamma  # Hệ số chiết khấu: mức độ coi trọng phần thưởng tương lai.
         self.epsilon = epsilon  # Xác suất chọn ngẫu nhiên để tiếp tục khám phá.
         self.epsilon_min = epsilon_min  # Mức khám phá thấp nhất sau khi giảm dần.
         self.epsilon_decay = epsilon_decay  # Hệ số giảm epsilon sau mỗi episode.
         self.initial_q = initial_q  # Giá trị Q khởi tạo cho cặp (s, a) chưa từng gặp.
-        self.replay_capacity = replay_capacity
-        self.replay_batch_size = replay_batch_size
         self.rng = random.Random(seed)  # Bộ sinh số riêng giúp kết quả có thể lặp lại.
 
         # B1: Khởi tạo bảng Q rỗng. Cặp (S, A) chưa gặp dùng initial_q.
         self.q_table: Dict[Tuple[str, int], float] = {}
-        self.visit_counts: Dict[Tuple[str, int], int] = {} #Ktao bảng đếm lượt thăm
-        self.replay_buffer: Deque[ReplayTransition] = deque(maxlen=replay_capacity) #Ktao bộ nhớ đệm
-
-    @staticmethod
-    def _resolve_key(action: int, action_keys: Optional[Mapping[int, int]]) -> int:
-        if action_keys is None:
-            return action
-        return action_keys.get(action, action)
 
     def choose_action(
         self,
@@ -128,102 +99,28 @@ class QLearningAgent:
         next_valid_actions: Sequence[int],
         done: bool,
         *,
-        steps: int = 1,
         action_key: Optional[int] = None,
         next_action_keys: Optional[Mapping[int, int]] = None,
-        record_experience: bool = True,
     ) -> None:
-        """Cập nhật Q(s, a) theo công thức Q-learning (hỗ trợ Semi-MDP nhiều phút ``steps``).
-
-        Q mới = Q cũ + alpha * (reward + gamma^steps * max Q(next_state, a') - Q cũ)
-        """
-        key = action if action_key is None else action_key
-        table_key = (state, key)
-        self.visit_counts[table_key] = self.visit_counts.get(table_key, 0) + 1
-        learning_rate = self._effective_alpha(state, key)
-
-        resolved_next_keys = tuple(
-            dict.fromkeys(
-                self._resolve_key(next_action, next_action_keys)
-                for next_action in next_valid_actions
-            )
+        """Cập nhật Q-table."""
+        key = (state, action if action_key is None else action_key)
+        old_q = self.q_table.get(key, self.initial_q)
+        # B7: Khi kết thúc, giá trị tương lai bằng 0.
+        best_next_q = 0.0 if done else max(
+            (
+                self.q_table.get((next_state, self._resolve_key(a, next_action_keys)), self.initial_q)
+                for a in next_valid_actions
+            ),
+            default=0.0,
         )
-        self._apply_bellman_update(
-            state=state,
-            key=key,
-            reward=reward,
-            next_state=next_state,
-            next_keys=resolved_next_keys,
-            done=done,
-            steps=steps,
-            learning_rate=learning_rate,
-        )
+        # B7: Q mới = Q cũ + alpha * (R + gamma * max Q(S', a) - Q cũ).
+        self.q_table[key] = old_q + self.alpha * (reward + self.gamma * best_next_q - old_q)
 
-        if record_experience and self.replay_capacity > 0:
-            self.replay_buffer.append(
-                (state, key, float(reward), next_state, resolved_next_keys, bool(done), max(1, int(steps)))
-            )
-
-    # Alpha hiệu dụng giảm theo số lần thăm cặp (S, A) khi bật adaptive_alpha.
-    def _effective_alpha(self, state: str, key: int) -> float:
-        if not self.adaptive_alpha:
-            return self.alpha
-        visits = self.visit_counts.get((state, key), 1)
-        decayed = self.alpha / (1.0 + self.alpha_decay * max(0, visits - 1))
-        return max(self.alpha_min, decayed)
-
-    def _apply_bellman_update(
-        self,
-        state: str,
-        key: int,
-        reward: float,
-        next_state: str,
-        next_keys: Sequence[int],
-        done: bool,
-        steps: int,
-        learning_rate: float,
-    ) -> None:
-        # B7: target - old_value là sai số TD. Alpha quyết định mức cập nhật Q.
-        old_value = self.q_table.get((state, key), self.initial_q)
-        # B9: Không cộng giá trị tương lai khi kết thúc hoặc không có ứng viên.
-        if done or not next_keys:
-            future_value = 0.0
-        else:
-            future_value = max(
-                self.q_table.get((next_state, next_key), self.initial_q)
-                for next_key in next_keys
-            )
-
-        # Semi-MDP: reward đã được chiết khấu theo từng phút. steps là thời lượng chuyển tiếp.
-        # Mục tiêu Bellman là reward + gamma^steps * max Q(S', a).
-        discount = self.gamma ** max(1, steps)
-        target = reward + discount * future_value
-        self.q_table[(state, key)] = old_value + learning_rate * (target - old_value)
-
-    # Học lại từ một nhóm trải nghiệm trong replay buffer.
-    def replay_experiences(self, batch_size: Optional[int] = None) -> int:
-        """Ôn tập ngẫu nhiên các trải nghiệm đã lưu để lan truyền phần thưởng trễ nhanh hơn."""
-        if not self.replay_buffer:
-            return 0
-        count = self.replay_batch_size if batch_size is None else batch_size
-        if count <= 0:
-            return 0
-
-        sample_size = min(count, len(self.replay_buffer))
-        transitions = self.rng.sample(list(self.replay_buffer), sample_size)
-        for state, key, reward, next_state, next_keys, done, steps in transitions:
-            learning_rate = max(self.alpha_min, 0.5 * self._effective_alpha(state, key))
-            self._apply_bellman_update(
-                state=state,
-                key=key,
-                reward=reward,
-                next_state=next_state,
-                next_keys=next_keys,
-                done=done,
-                steps=steps,
-                learning_rate=learning_rate,
-            )
-        return sample_size
+    @staticmethod
+    def _resolve_key(action: int, action_keys: Optional[Mapping[int, int]]) -> int:
+        if action_keys is None:
+            return action
+        return action_keys.get(action, action)
 
     def decay_exploration(self) -> None:
         """Giảm xác suất khám phá sau mỗi episode, giữ epsilon không dưới giới hạn."""
@@ -246,12 +143,8 @@ class QLearningAgent:
         agent.load(path)
         return agent
 
-    @classmethod
-    def load_from_file(cls, path: Union[Path, str], **kwargs) -> "QLearningAgent":
-        """Nạp Q-table từ file JSON và trả về một instance QLearningAgent mới."""
-        agent = cls(**kwargs)
-        agent.load(path)
-        return agent
+    # Tên được bộ điều phối giao diện dùng để nạp checkpoint.
+    load_from_file = from_checkpoint
 
     def load(self, path: Union[Path, str]) -> None:
         """Đọc Q-table JSON và báo lỗi rõ nếu cấu trúc dữ liệu không đúng."""
